@@ -6,3 +6,6 @@ Thumbs.db
 *.egg-info/
 dist/
 build/
+macos-app/.build/
+macos-app/.swiftpm/
+
