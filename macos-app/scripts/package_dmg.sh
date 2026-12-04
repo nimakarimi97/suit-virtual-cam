@@ -9,6 +9,8 @@ APP_NAME="SuitCam"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 DMG_STAGING="$DIST_DIR/dmg-staging"
 DMG_PATH="$DIST_DIR/${APP_NAME}-AppleSilicon.dmg"
+ICONSET_DIR="$DIST_DIR/${APP_NAME}.iconset"
+ICON_PATH="$APP_BUNDLE/Contents/Resources/${APP_NAME}.icns"
 
 echo "Building ${APP_NAME} (Release)..."
 cd "$MACOS_DIR"
@@ -21,11 +23,23 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_PATH"
+rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_PATH" "$ICONSET_DIR"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$DMG_STAGING"
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 chmod +x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+
+ICON_SOURCE="$DIST_DIR/${APP_NAME}-icon.png"
+swift "$SCRIPT_DIR/generate_app_icon.swift" "$ICON_SOURCE"
+mkdir -p "$ICONSET_DIR"
+for size in 16 32 128 256 512; do
+  double_size=$((size * 2))
+  sips -z "$size" "$size" "$ICON_SOURCE" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+  sips -z "$double_size" "$double_size" "$ICON_SOURCE" \
+    --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET_DIR" -o "$ICON_PATH"
+rm -rf "$ICONSET_DIR" "$ICON_SOURCE"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -48,6 +62,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <string>1.0.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>CFBundleIconFile</key>
+    <string>SuitCam</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
