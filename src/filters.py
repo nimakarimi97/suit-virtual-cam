@@ -1,9 +1,9 @@
-"""Signal smoothing (One-Euro Filter) and geometric suit transform helpers."""
+"""Signal smoothing (One-Euro Filter) and geometric suit/arm placement helpers."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -63,33 +63,47 @@ class Point2DFilter:
 
 
 @dataclass(frozen=True)
-class SuitPlacement:
-    """Computed 3-point affine correspondence and neck-protection bounds."""
+class ArmChain:
+    shoulder: tuple[float, float]
+    elbow: tuple[float, float]
+    wrist: tuple[float, float] | None = None
 
-    src_points: np.ndarray  # shape (3, 2): left shoulder, right shoulder, chest bottom
-    dst_points: np.ndarray  # shape (3, 2) in frame pixel coordinates
+
+@dataclass(frozen=True)
+class SuitPlacement:
+    """Computed 3-point affine correspondence, arm chains, and tight hand-occlusion centers."""
+
+    src_points: np.ndarray
+    dst_points: np.ndarray
     neck_center: tuple[float, float]
     shoulder_width: float
     collar_top_y: float
+    arms: list[ArmChain] = field(default_factory=list)
+    raised_hand_centers: list[tuple[float, float]] = field(default_factory=list)
 
 
 def compute_suit_placement(
     suit_size: tuple[int, int],
     left_shoulder: tuple[float, float],
     right_shoulder: tuple[float, float],
+    left_elbow: tuple[float, float] | None = None,
+    right_elbow: tuple[float, float] | None = None,
+    left_wrist: tuple[float, float] | None = None,
+    right_wrist: tuple[float, float] | None = None,
     hip_center: tuple[float, float] | None = None,
     chin_point: tuple[float, float] | None = None,
     collar_offset: float = 0.0,
     width_scale: float = 1.0,
 ) -> SuitPlacement:
-    """Compute a 3-point affine mapping from suit template to live torso."""
+    """Compute a 3-point affine torso mapping, articulated sleeves, and raised-hand centers."""
     sw, sh = suit_size
     lx, ly = left_shoulder
     rx, ry = right_shoulder
 
-    # Ensure left is on the viewer's left (smaller x)
     if lx > rx:
         lx, ly, rx, ry = rx, ry, lx, ly
+        left_elbow, right_elbow = right_elbow, left_elbow
+        left_wrist, right_wrist = right_wrist, left_wrist
 
     shoulder_vec_x = rx - lx
     shoulder_vec_y = ry - ly
@@ -98,13 +112,11 @@ def compute_suit_placement(
     mid_x = (lx + rx) * 0.5
     mid_y = (ly + ry) * 0.5
 
-    # Perpendicular downward unit vector in image coordinates
     perp_x = -shoulder_vec_y / shoulder_dist
     perp_y = shoulder_vec_x / shoulder_dist
     if perp_y < 0:
         perp_x, perp_y = -perp_x, -perp_y
 
-    # Collar top sits slightly above shoulder midpoint, respecting chin height if detected
     collar_lift = shoulder_dist * (0.24 - collar_offset)
     collar_x = mid_x - perp_x * collar_lift
     collar_y = mid_y - perp_y * collar_lift
@@ -114,7 +126,6 @@ def compute_suit_placement(
         if collar_y < min_collar_y:
             collar_y = min_collar_y
 
-    # Torso depth vector (from shoulder line down toward chest/hips)
     if hip_center is not None:
         torso_len = max(
             shoulder_dist * 1.15,
@@ -126,8 +137,7 @@ def compute_suit_placement(
     chest_x = collar_x + perp_x * torso_len
     chest_y = collar_y + perp_y * torso_len
 
-    # Expand shoulder landmarks outward to match jacket outer shoulder seam in asset
-    half_pad = 0.34 * width_scale
+    half_pad = 0.36 * width_scale
     dst_left = (
         collar_x - shoulder_vec_x * (0.5 + half_pad),
         collar_y - shoulder_vec_y * (0.5 + half_pad) + perp_y * shoulder_dist * 0.14,
@@ -138,15 +148,44 @@ def compute_suit_placement(
     )
     dst_points = np.array([dst_left, dst_right, (chest_x, chest_y)], dtype=np.float32)
 
-    # Matching anchors in the suit PNG template
     src_points = np.array(
         [
-            [sw * 0.085, sh * 0.225],
-            [sw * 0.915, sh * 0.225],
+            [sw * 0.075, sh * 0.225],
+            [sw * 0.925, sh * 0.225],
             [sw * 0.500, sh * 0.960],
         ],
         dtype=np.float32,
     )
+
+    arms: list[ArmChain] = []
+    l_anchor = (lx - shoulder_vec_x * 0.08 * width_scale, ly - shoulder_vec_y * 0.08 * width_scale)
+    r_anchor = (rx + shoulder_vec_x * 0.08 * width_scale, ry + shoulder_vec_y * 0.08 * width_scale)
+    if left_elbow is not None:
+        arms.append(ArmChain(shoulder=l_anchor, elbow=left_elbow, wrist=left_wrist))
+    if right_elbow is not None:
+        arms.append(ArmChain(shoulder=r_anchor, elbow=right_elbow, wrist=right_wrist))
+
+    # Top-down coords (smaller y = higher). Only occlude hands raised inside chest zone.
+    raised_hands: list[tuple[float, float]] = []
+    chest_left_x = lx - shoulder_dist * 0.12
+    chest_right_x = rx + shoulder_dist * 0.12
+
+    for elbow_opt, wrist_opt in ((left_elbow, left_wrist), (right_elbow, right_wrist)):
+        if wrist_opt is None:
+            continue
+        wx, wy = wrist_opt
+        in_chest_x = chest_left_x <= wx <= chest_right_x
+        is_raised = wy < collar_y + shoulder_dist * 0.65 and (
+            (wy < elbow_opt[1] - 10) if elbow_opt is not None else in_chest_x
+        )
+        if is_raised and in_chest_x:
+            if elbow_opt is not None:
+                dx, dy = wx - elbow_opt[0], wy - elbow_opt[1]
+                length = max(1.0, math.hypot(dx, dy))
+                shift = min(shoulder_dist * 0.16, length * 0.25)
+                raised_hands.append((wx + (dx / length) * shift, wy + (dy / length) * shift))
+            else:
+                raised_hands.append((wx, wy))
 
     return SuitPlacement(
         src_points=src_points,
@@ -154,4 +193,6 @@ def compute_suit_placement(
         neck_center=(collar_x, collar_y),
         shoulder_width=shoulder_dist,
         collar_top_y=collar_y,
+        arms=arms,
+        raised_hand_centers=raised_hands,
     )

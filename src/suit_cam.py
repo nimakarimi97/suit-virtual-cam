@@ -11,7 +11,9 @@ from pathlib import Path
 
 import cv2
 
-from vision_pipeline import PipelineConfig, SuitVisionPipeline
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "assets"))
+from generate_suit import JACKET_COLORS, SHIRT_COLORS, THEMES, TIE_COLORS, build_suit_rgba  # noqa: E402
+from vision_pipeline import PipelineConfig, SuitVisionPipeline  # noqa: E402
 
 
 class ThreadedCapture:
@@ -43,7 +45,6 @@ class ThreadedCapture:
 
 
 def parse_args() -> argparse.Namespace:
-    assets_dir = Path(__file__).resolve().parent.parent / "assets"
     parser = argparse.ArgumentParser(
         description="Real-time Suit & Tie Virtual Camera for Google Meet & Microsoft Teams."
     )
@@ -51,29 +52,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=1280, help="Capture width")
     parser.add_argument("--height", type=int, default=720, help="Capture height")
     parser.add_argument("--fps", type=int, default=30, help="Target FPS")
-    parser.add_argument(
-        "--preset",
-        choices=["navy", "charcoal"],
-        default="navy",
-        help="Built-in suit preset",
-    )
+    parser.add_argument("--theme", choices=list(THEMES.keys()), default="executive_navy", help="10 preset suit themes")
+    parser.add_argument("--jacket", choices=list(JACKET_COLORS.keys()), default=None, help="Override jacket color")
+    parser.add_argument("--shirt", choices=list(SHIRT_COLORS.keys()), default=None, help="Override shirt color")
+    parser.add_argument("--tie", choices=list(TIE_COLORS.keys()), default=None, help="Override tie color or 'none'")
     parser.add_argument("--suit", type=Path, default=None, help="Custom RGBA suit PNG")
     parser.add_argument("--collar-offset", type=float, default=0.0, help="Vertical collar shift")
     parser.add_argument("--width-scale", type=float, default=1.0, help="Suit shoulder width multiplier")
+    parser.add_argument("--no-sleeves", action="store_true", help="Disable articulated arm sleeves")
     parser.add_argument("--no-face-mesh", action="store_true", help="Disable FaceMesh jawline tracking")
-    parser.add_argument("--no-hand-occlusion", action="store_true", help="Disable hand-in-front occlusion")
+    parser.add_argument("--no-hand-occlusion", action="store_true", help="Disable raised-hand occlusion")
     parser.add_argument("--no-lighting-match", action="store_true", help="Disable room lighting matching")
-    parser.add_argument("--preview", action="store_true", help="Show local OpenCV preview window")
+    parser.add_argument("--preview", action="store_true", help="Show local OpenCV preview window (keys 1-9,0 switch themes)")
     parser.add_argument("--show-fps", action="store_true", help="Draw live FPS on preview window")
     parser.add_argument("--no-virtual-cam", action="store_true", help="Disable virtual camera output")
-    args = parser.parse_args()
-    if args.suit is None:
-        args.suit = assets_dir / f"suit_{args.preset}.png"
-    return args
+    return parser.parse_args()
 
 
 def open_webcam(index: int, width: int, height: int, fps: int) -> cv2.VideoCapture:
-    """Open webcam using the best backend for macOS or Windows."""
     system = platform.system()
     if system == "Windows":
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
@@ -92,18 +88,28 @@ def open_webcam(index: int, width: int, height: int, fps: int) -> cv2.VideoCaptu
     return cap
 
 
+def _rgb_to_bgr(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (rgb[2], rgb[1], rgb[0])
+
+
 def main() -> int:
     args = parse_args()
 
-    if not args.suit.exists():
-        print(f"Error: Suit asset not found at {args.suit}", file=sys.stderr)
-        print("Run: python assets/generate_suit.py", file=sys.stderr)
-        return 1
+    theme_jacket, theme_shirt, theme_tie = THEMES[args.theme]
+    jacket = args.jacket or theme_jacket
+    shirt = args.shirt or theme_shirt
+    tie = args.tie or theme_tie
 
-    suit_rgba = cv2.imread(str(args.suit), cv2.IMREAD_UNCHANGED)
-    if suit_rgba is None or suit_rgba.shape[2] != 4:
-        print("Error: Suit image must be a valid 4-channel RGBA PNG.", file=sys.stderr)
-        return 1
+    if args.suit is not None:
+        if not args.suit.exists():
+            print(f"Error: Suit asset not found at {args.suit}", file=sys.stderr)
+            return 1
+        suit_bgra = cv2.imread(str(args.suit), cv2.IMREAD_UNCHANGED)
+        if suit_bgra is None or suit_bgra.shape[2] != 4:
+            print("Error: Suit image must be a valid 4-channel RGBA PNG.", file=sys.stderr)
+            return 1
+    else:
+        suit_bgra = build_suit_rgba(jacket=jacket, shirt=shirt, tie=tie)
 
     cap = open_webcam(args.camera, args.width, args.height, args.fps)
     if not cap.isOpened():
@@ -115,13 +121,16 @@ def main() -> int:
 
     reader = ThreadedCapture(cap)
     pipeline = SuitVisionPipeline(
-        suit_rgba,
+        suit_bgra,
         config=PipelineConfig(
             collar_offset=args.collar_offset,
             width_scale=args.width_scale,
             enable_face_mesh=not args.no_face_mesh,
+            enable_arm_sleeves=not args.no_sleeves,
             enable_hand_occlusion=not args.no_hand_occlusion,
             enable_lighting_match=not args.no_lighting_match,
+            jacket_bgr=_rgb_to_bgr(JACKET_COLORS[jacket]),
+            cuff_bgr=_rgb_to_bgr(SHIRT_COLORS[shirt]),
         ),
     )
 
@@ -137,6 +146,7 @@ def main() -> int:
         )
         print(f"Virtual camera started: {vcam.device} ({actual_w}x{actual_h}@{args.fps}fps)")
 
+    theme_keys = list(THEMES.keys())
     last_t = time.monotonic()
     fps_ema = float(args.fps)
 
@@ -172,9 +182,19 @@ def main() -> int:
                         (80, 255, 140),
                         2,
                     )
-                cv2.imshow("Suit Virtual Cam (Press Q to quit)", preview_frame)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
+                cv2.imshow("Suit Virtual Cam (Keys 1-9,0: Themes | Q: Quit)", preview_frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
                     break
+                if ord("1") <= key <= ord("9") or key == ord("0"):
+                    idx = 9 if key == ord("0") else key - ord("1")
+                    t_name = theme_keys[idx]
+                    j, s, t = THEMES[t_name]
+                    pipeline.set_wardrobe(
+                        build_suit_rgba(jacket=j, shirt=s, tie=t),
+                        _rgb_to_bgr(JACKET_COLORS[j]),
+                        _rgb_to_bgr(SHIRT_COLORS[s]),
+                    )
     except KeyboardInterrupt:
         pass
     finally:

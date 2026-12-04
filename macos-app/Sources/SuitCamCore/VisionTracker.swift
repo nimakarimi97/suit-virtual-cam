@@ -29,10 +29,13 @@ public final class VisionTracker: @unchecked Sendable {
     private var latestOutput = TrackingOutput(subject: nil, segmentationMask: nil, inferenceMs: 0)
     private var lShoulderFilter = Point2DFilter(minCutoff: 1.4, beta: 0.05)
     private var rShoulderFilter = Point2DFilter(minCutoff: 1.4, beta: 0.05)
+    private var lElbowFilter = Point2DFilter(minCutoff: 1.3, beta: 0.05)
+    private var rElbowFilter = Point2DFilter(minCutoff: 1.3, beta: 0.05)
+    private var lWristFilter = Point2DFilter(minCutoff: 1.5, beta: 0.06)
+    private var rWristFilter = Point2DFilter(minCutoff: 1.5, beta: 0.06)
     private var hipFilter = Point2DFilter(minCutoff: 1.0, beta: 0.02)
     private var chinFilter = Point2DFilter(minCutoff: 1.8, beta: 0.06)
 
-    // Reused requests so Vision keeps ANE pipelines warm across frames
     private let segmentationRequest: VNGeneratePersonSegmentationRequest = {
         let req = VNGeneratePersonSegmentationRequest()
         req.qualityLevel = .balanced
@@ -48,7 +51,6 @@ public final class VisionTracker: @unchecked Sendable {
         return latestOutput
     }
 
-    /// Submit a pixel buffer for ANE inference; drops frame if ANE is still busy on previous frame.
     public func submit(pixelBuffer: CVPixelBuffer, enableFaceLandmarks: Bool, enableSegmentation: Bool) {
         lock.lock()
         if isProcessing {
@@ -108,6 +110,21 @@ public final class VisionTracker: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func smoothedPoint(
+        _ pose: VNHumanBodyPoseObservation,
+        joint: VNHumanBodyPoseObservation.JointName,
+        minConfidence: Float,
+        width: CGFloat,
+        height: CGFloat,
+        timestamp: Double,
+        filter: inout Point2DFilter
+    ) -> CGPoint? {
+        guard let pt = try? pose.recognizedPoint(joint), pt.confidence > minConfidence else {
+            return nil
+        }
+        return filter.filter(CGPoint(x: pt.location.x * width, y: pt.location.y * height), timestamp: timestamp)
+    }
+
     private func extractSubject(
         poseObservation: VNHumanBodyPoseObservation?,
         faceObservation: VNFaceObservation?,
@@ -117,18 +134,16 @@ public final class VisionTracker: @unchecked Sendable {
     ) -> TrackedSubject? {
         guard let pose = poseObservation else { return nil }
         guard
-            let lSh = try? pose.recognizedPoint(.leftShoulder),
-            let rSh = try? pose.recognizedPoint(.rightShoulder),
-            lSh.confidence > 0.25,
-            rSh.confidence > 0.25
+            let smoothL = smoothedPoint(pose, joint: .leftShoulder, minConfidence: 0.25, width: width, height: height, timestamp: timestamp, filter: &lShoulderFilter),
+            let smoothR = smoothedPoint(pose, joint: .rightShoulder, minConfidence: 0.25, width: width, height: height, timestamp: timestamp, filter: &rShoulderFilter)
         else {
             return nil
         }
 
-        let rawL = CGPoint(x: lSh.location.x * width, y: lSh.location.y * height)
-        let rawR = CGPoint(x: rSh.location.x * width, y: rSh.location.y * height)
-        let smoothL = lShoulderFilter.filter(rawL, timestamp: timestamp)
-        let smoothR = rShoulderFilter.filter(rawR, timestamp: timestamp)
+        let leftElbow = smoothedPoint(pose, joint: .leftElbow, minConfidence: 0.25, width: width, height: height, timestamp: timestamp, filter: &lElbowFilter)
+        let rightElbow = smoothedPoint(pose, joint: .rightElbow, minConfidence: 0.25, width: width, height: height, timestamp: timestamp, filter: &rElbowFilter)
+        let leftWrist = smoothedPoint(pose, joint: .leftWrist, minConfidence: 0.25, width: width, height: height, timestamp: timestamp, filter: &lWristFilter)
+        let rightWrist = smoothedPoint(pose, joint: .rightWrist, minConfidence: 0.25, width: width, height: height, timestamp: timestamp, filter: &rWristFilter)
 
         let neckPoint: CGPoint? = (try? pose.recognizedPoint(.neck)).flatMap {
             $0.confidence > 0.25 ? CGPoint(x: $0.location.x * width, y: $0.location.y * height) : nil
@@ -145,14 +160,6 @@ public final class VisionTracker: @unchecked Sendable {
                 y: (lHip.location.y + rHip.location.y) * 0.5 * height
             )
             hipCenter = hipFilter.filter(rawHip, timestamp: timestamp)
-        }
-
-        var handPoints: [CGPoint] = []
-        if let lw = try? pose.recognizedPoint(.leftWrist), lw.confidence > 0.35 {
-            handPoints.append(CGPoint(x: lw.location.x * width, y: lw.location.y * height))
-        }
-        if let rw = try? pose.recognizedPoint(.rightWrist), rw.confidence > 0.35 {
-            handPoints.append(CGPoint(x: rw.location.x * width, y: rw.location.y * height))
         }
 
         var jawContour: [CGPoint] = []
@@ -177,12 +184,15 @@ public final class VisionTracker: @unchecked Sendable {
         return TrackedSubject(
             leftShoulder: smoothL,
             rightShoulder: smoothR,
+            leftElbow: leftElbow,
+            rightElbow: rightElbow,
+            leftWrist: leftWrist,
+            rightWrist: rightWrist,
             neckPoint: neckPoint,
             hipCenter: hipCenter,
             chinPoint: chinPoint,
             jawContour: jawContour,
-            faceCenter: faceCenter,
-            handPoints: handPoints
+            faceCenter: faceCenter
         )
     }
 }

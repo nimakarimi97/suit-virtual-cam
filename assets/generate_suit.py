@@ -1,122 +1,165 @@
-"""Generate high-resolution transparent suit-and-tie PNG assets with shading."""
+"""Modular suit, shirt, and tie PNG generator with 10 curated themes."""
 
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter
+import numpy as np
 
 
-SUIT_PRESETS = {
-    "navy": {
-        "jacket": (22, 33, 58, 255),
-        "lapel": (32, 46, 78, 255),
-        "lapel_edge": (16, 24, 44, 255),
-        "tie": (148, 24, 44, 255),
-        "tie_knot": (122, 18, 36, 255),
-        "tie_highlight": (175, 42, 62, 180),
-        "pocket_square": (240, 242, 248, 255),
-    },
-    "charcoal": {
-        "jacket": (38, 40, 46, 255),
-        "lapel": (52, 55, 62, 255),
-        "lapel_edge": (26, 28, 34, 255),
-        "tie": (28, 66, 122, 255),
-        "tie_knot": (20, 50, 96, 255),
-        "tie_highlight": (48, 92, 155, 180),
-        "pocket_square": (235, 238, 245, 255),
-    },
+JACKET_COLORS = {
+    "navy": (22, 34, 62),
+    "charcoal": (42, 45, 52),
+    "jet_black": (20, 21, 25),
+    "midnight_blue": (18, 26, 48),
+    "slate_gray": (76, 84, 96),
+    "espresso": (58, 40, 32),
+    "forest_green": (24, 52, 40),
+    "burgundy": (78, 24, 36),
+    "camel": (158, 126, 92),
+    "ivory": (226, 222, 212),
+}
+
+SHIRT_COLORS = {
+    "crisp_white": (245, 247, 251),
+    "sky_blue": (204, 226, 248),
+    "pale_pink": (246, 222, 228),
+    "ivory": (244, 238, 224),
+    "lavender": (226, 218, 244),
+    "light_gray": (212, 216, 222),
+    "charcoal": (58, 62, 70),
+    "black": (28, 30, 35),
+}
+
+TIE_COLORS = {
+    "burgundy": (146, 24, 44),
+    "navy": (24, 44, 86),
+    "royal_blue": (32, 78, 152),
+    "crimson": (178, 28, 36),
+    "emerald": (24, 98, 68),
+    "champagne_gold": (184, 152, 86),
+    "black": (24, 25, 30),
+    "silver": (136, 144, 156),
+    "burnt_orange": (176, 78, 32),
+    "none": None,
+}
+
+THEMES = {
+    "executive_navy": ("navy", "crisp_white", "burgundy"),
+    "wall_street_charcoal": ("charcoal", "crisp_white", "royal_blue"),
+    "classic_black": ("jet_black", "crisp_white", "black"),
+    "boardroom_midnight": ("midnight_blue", "sky_blue", "silver"),
+    "modern_monochrome": ("jet_black", "black", "silver"),
+    "savile_row_slate": ("slate_gray", "crisp_white", "crimson"),
+    "silicon_valley_smart": ("navy", "sky_blue", "none"),
+    "warm_espresso": ("espresso", "ivory", "burnt_orange"),
+    "british_racing_green": ("forest_green", "crisp_white", "champagne_gold"),
+    "summer_riviera": ("camel", "crisp_white", "navy"),
 }
 
 
-def generate_suit_png(
-    output_path: Path,
-    preset: str = "navy",
+def _scale_rgb(rgb: tuple[int, int, int], factor: float) -> tuple[int, int, int, int]:
+    return (
+        min(255, max(0, int(rgb[0] * factor))),
+        min(255, max(0, int(rgb[1] * factor))),
+        min(255, max(0, int(rgb[2] * factor))),
+        255,
+    )
+
+
+def build_suit_rgba(
+    jacket: str = "navy",
+    shirt: str = "crisp_white",
+    tie: str = "burgundy",
     width: int = 1000,
     height: int = 860,
-) -> None:
-    """Render a shaded suit jacket, crisp shirt collar, tie, and pocket square."""
-    palette = SUIT_PRESETS[preset]
+) -> np.ndarray:
+    """Render a shaded suit, shirt, and tie as an OpenCV BGRA numpy array."""
+    from PIL import Image, ImageDraw, ImageFilter
+    j_rgb = JACKET_COLORS[jacket]
+    s_rgb = SHIRT_COLORS[shirt]
+    t_rgb = TIE_COLORS[tie]
+
+    lapel_factor = 0.92 if jacket in ("ivory", "camel") else 1.28
+    jacket_rgba = (*j_rgb, 255)
+    lapel_rgba = _scale_rgb(j_rgb, lapel_factor)
+    edge_rgba = _scale_rgb(j_rgb, 0.72)
+    shirt_rgba = (*s_rgb, 255)
+    placket_rgba = _scale_rgb(s_rgb, 0.92)
+    button_rgba = _scale_rgb(s_rgb, 0.84)
+
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     cx = width // 2
     neck_y = 75
 
-    # 1. White dress shirt V-neck + subtle vertical chest shading
-    shirt_pts = [
-        (cx - 140, neck_y),
-        (cx + 140, neck_y),
-        (cx + 175, height),
-        (cx - 175, height),
-    ]
-    draw.polygon(shirt_pts, fill=(244, 246, 250, 255))
-
-    # Shirt button placket subtle shadow
-    draw.rectangle(
-        [cx - 12, neck_y + 70, cx + 12, height],
-        fill=(232, 235, 242, 255),
-    )
-
-    # 2. Tie shadow on shirt
-    shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    s_draw = ImageDraw.Draw(shadow_layer)
-    s_draw.polygon(
-        [
-            (cx - 32, neck_y + 28),
-            (cx + 36, neck_y + 28),
-            (cx + 50, height),
-            (cx - 42, height),
-        ],
-        fill=(0, 0, 0, 55),
-    )
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=8))
-    img = Image.alpha_composite(img, shadow_layer)
-    draw = ImageDraw.Draw(img)
-
-    # 3. Tie body & knot
-    tie_body = [
-        (cx - 18, neck_y + 72),
-        (cx + 18, neck_y + 72),
-        (cx + 44, height - 30),
-        (cx, height),
-        (cx - 44, height - 30),
-    ]
-    draw.polygon(tie_body, fill=palette["tie"])
-
-    # Subtle diagonal highlight on tie
+    # 1. Shirt V-neck + placket
     draw.polygon(
-        [
-            (cx - 8, neck_y + 82),
-            (cx + 10, neck_y + 82),
-            (cx + 22, height - 45),
-            (cx - 12, height - 45),
-        ],
-        fill=palette["tie_highlight"],
+        [(cx - 145, neck_y), (cx + 145, neck_y), (cx + 180, height), (cx - 180, height)],
+        fill=shirt_rgba,
     )
+    draw.rectangle([cx - 12, neck_y + 65, cx + 12, height], fill=placket_rgba)
 
-    tie_knot = [
-        (cx - 30, neck_y + 22),
-        (cx + 30, neck_y + 22),
-        (cx + 20, neck_y + 74),
-        (cx - 20, neck_y + 74),
-    ]
-    draw.polygon(tie_knot, fill=palette["tie_knot"])
+    if t_rgb is None:
+        draw.ellipse([cx - 6, neck_y + 125, cx + 6, neck_y + 137], fill=button_rgba)
+        draw.ellipse([cx - 6, neck_y + 215, cx + 6, neck_y + 227], fill=button_rgba)
+    else:
+        # 2. Tie shadow + tie + knot
+        shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        s_draw = ImageDraw.Draw(shadow_layer)
+        s_draw.polygon(
+            [(cx - 32, neck_y + 28), (cx + 36, neck_y + 28), (cx + 50, height), (cx - 42, height)],
+            fill=(0, 0, 0, 55),
+        )
+        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=8))
+        img = Image.alpha_composite(img, shadow_layer)
+        draw = ImageDraw.Draw(img)
 
-    # 4. Shirt collar flaps + soft under-collar shadow
+        draw.polygon(
+            [
+                (cx - 18, neck_y + 72),
+                (cx + 18, neck_y + 72),
+                (cx + 44, height - 30),
+                (cx, height),
+                (cx - 44, height - 30),
+            ],
+            fill=(*t_rgb, 255),
+        )
+        draw.polygon(
+            [
+                (cx - 7, neck_y + 84),
+                (cx + 9, neck_y + 84),
+                (cx + 20, height - 48),
+                (cx - 10, height - 48),
+            ],
+            fill=_scale_rgb(t_rgb, 1.18),
+        )
+        draw.polygon(
+            [
+                (cx - 30, neck_y + 22),
+                (cx + 30, neck_y + 22),
+                (cx + 20, neck_y + 74),
+                (cx - 20, neck_y + 74),
+            ],
+            fill=_scale_rgb(t_rgb, 0.82),
+        )
+
+    # 3. Shirt collar flaps + soft shadow
+    collar_spread = 32 if t_rgb is None else 20
     collar_shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     cs_draw = ImageDraw.Draw(collar_shadow)
     cs_draw.polygon(
         [
-            (cx - 128, neck_y),
-            (cx - 20, neck_y + 28),
-            (cx - 46, neck_y + 108),
+            (cx - 126, neck_y),
+            (cx - collar_spread, neck_y + 28),
+            (cx - (collar_spread + 26), neck_y + 108),
             (cx - 134, neck_y + 52),
         ],
         fill=(0, 0, 0, 65),
     )
     cs_draw.polygon(
         [
-            (cx + 128, neck_y),
-            (cx + 20, neck_y + 28),
-            (cx + 46, neck_y + 108),
+            (cx + 126, neck_y),
+            (cx + collar_spread, neck_y + 28),
+            (cx + (collar_spread + 26), neck_y + 108),
             (cx + 134, neck_y + 52),
         ],
         fill=(0, 0, 0, 65),
@@ -125,76 +168,85 @@ def generate_suit_png(
     img = Image.alpha_composite(img, collar_shadow)
     draw = ImageDraw.Draw(img)
 
-    left_collar = [
-        (cx - 126, neck_y - 6),
-        (cx - 20, neck_y + 24),
-        (cx - 44, neck_y + 100),
-        (cx - 132, neck_y + 44),
-    ]
-    right_collar = [
-        (cx + 126, neck_y - 6),
-        (cx + 20, neck_y + 24),
-        (cx + 44, neck_y + 100),
-        (cx + 132, neck_y + 44),
-    ]
-    draw.polygon(left_collar, fill=(255, 255, 255, 255), outline=(215, 220, 230, 255))
-    draw.polygon(right_collar, fill=(255, 255, 255, 255), outline=(215, 220, 230, 255))
-
-    # 5. Jacket shoulders & torso (curved shoulder silhouette)
-    left_jacket = [
-        (cx - 118, neck_y + 6),
-        (cx - 260, neck_y + 48),
-        (cx - 415, neck_y + 122),
-        (cx - 485, neck_y + 260),
-        (cx - 495, height),
-        (cx - 12, height),
-        (cx - 12, neck_y + 365),
-    ]
-    right_jacket = [
-        (cx + 118, neck_y + 6),
-        (cx + 260, neck_y + 48),
-        (cx + 415, neck_y + 122),
-        (cx + 485, neck_y + 260),
-        (cx + 495, height),
-        (cx + 12, height),
-        (cx + 12, neck_y + 365),
-    ]
-    draw.polygon(left_jacket, fill=palette["jacket"])
-    draw.polygon(right_jacket, fill=palette["jacket"])
-
-    # Jacket center overlap + button
     draw.polygon(
         [
-            (cx - 14, neck_y + 365),
-            (cx + 14, neck_y + 365),
-            (cx + 16, height),
-            (cx - 16, height),
+            (cx - 126, neck_y - 6),
+            (cx - collar_spread, neck_y + 24),
+            (cx - (collar_spread + 26), neck_y + 102),
+            (cx - 132, neck_y + 46),
         ],
-        fill=palette["jacket"],
+        fill=shirt_rgba,
+        outline=button_rgba,
     )
-    draw.ellipse([cx - 13, neck_y + 420, cx + 13, neck_y + 446], fill=(16, 20, 30, 255))
+    draw.polygon(
+        [
+            (cx + 126, neck_y - 6),
+            (cx + collar_spread, neck_y + 24),
+            (cx + (collar_spread + 26), neck_y + 102),
+            (cx + 132, neck_y + 46),
+        ],
+        fill=shirt_rgba,
+        outline=button_rgba,
+    )
 
-    # 6. Lapels with subtle notch and inner edge
-    left_lapel = [
-        (cx - 118, neck_y + 6),
-        (cx - 196, neck_y + 150),
-        (cx - 162, neck_y + 162),
-        (cx - 192, neck_y + 185),
-        (cx - 14, neck_y + 365),
-        (cx - 68, neck_y + 145),
-    ]
-    right_lapel = [
-        (cx + 118, neck_y + 6),
-        (cx + 196, neck_y + 150),
-        (cx + 162, neck_y + 162),
-        (cx + 192, neck_y + 185),
-        (cx + 14, neck_y + 365),
-        (cx + 68, neck_y + 145),
-    ]
-    draw.polygon(left_lapel, fill=palette["lapel"], outline=palette["lapel_edge"])
-    draw.polygon(right_lapel, fill=palette["lapel"], outline=palette["lapel_edge"])
+    # 4. Jacket halves
+    draw.polygon(
+        [
+            (cx - 118, neck_y + 6),
+            (cx - 275, neck_y + 46),
+            (cx - 445, neck_y + 120),
+            (cx - 498, neck_y + 265),
+            (cx - 498, height),
+            (cx - 12, height),
+            (cx - 12, neck_y + 365),
+        ],
+        fill=jacket_rgba,
+    )
+    draw.polygon(
+        [
+            (cx + 118, neck_y + 6),
+            (cx + 275, neck_y + 46),
+            (cx + 445, neck_y + 120),
+            (cx + 498, neck_y + 265),
+            (cx + 498, height),
+            (cx + 12, height),
+            (cx + 12, neck_y + 365),
+        ],
+        fill=jacket_rgba,
+    )
+    draw.polygon(
+        [(cx - 14, neck_y + 365), (cx + 14, neck_y + 365), (cx + 16, height), (cx - 16, height)],
+        fill=jacket_rgba,
+    )
+    draw.ellipse([cx - 13, neck_y + 420, cx + 13, neck_y + 446], fill=edge_rgba)
 
-    # 7. Pocket square (viewer's right = wearer's left chest)
+    # 5. Lapels
+    draw.polygon(
+        [
+            (cx - 118, neck_y + 6),
+            (cx - 196, neck_y + 150),
+            (cx - 162, neck_y + 162),
+            (cx - 192, neck_y + 185),
+            (cx - 14, neck_y + 365),
+            (cx - 68, neck_y + 145),
+        ],
+        fill=lapel_rgba,
+        outline=edge_rgba,
+    )
+    draw.polygon(
+        [
+            (cx + 118, neck_y + 6),
+            (cx + 196, neck_y + 150),
+            (cx + 162, neck_y + 162),
+            (cx + 192, neck_y + 185),
+            (cx + 14, neck_y + 365),
+            (cx + 68, neck_y + 145),
+        ],
+        fill=lapel_rgba,
+        outline=edge_rgba,
+    )
+
+    # 6. Pocket square
     draw.polygon(
         [
             (cx + 195, neck_y + 310),
@@ -203,20 +255,32 @@ def generate_suit_png(
             (cx + 288, neck_y + 286),
             (cx + 305, neck_y + 318),
         ],
-        fill=palette["pocket_square"],
+        fill=shirt_rgba,
     )
-    draw.rectangle(
-        [cx + 190, neck_y + 312, cx + 310, neck_y + 328],
-        fill=palette["lapel_edge"],
-    )
+    draw.rectangle([cx + 190, neck_y + 312, cx + 310, neck_y + 326], fill=edge_rgba)
 
+    rgba = np.array(img, dtype=np.uint8)
+    # Convert RGBA -> BGRA for OpenCV
+    return rgba[:, :, [2, 1, 0, 3]]
+
+
+def generate_suit_png(
+    output_path: Path,
+    jacket: str = "navy",
+    shirt: str = "crisp_white",
+    tie: str = "burgundy",
+) -> None:
+    from PIL import Image
+
+    bgra = build_suit_rgba(jacket=jacket, shirt=shirt, tie=tie)
+    rgba = bgra[:, :, [2, 1, 0, 3]]
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(output_path, "PNG")
+    Image.fromarray(rgba, "RGBA").save(output_path, "PNG")
 
 
 if __name__ == "__main__":
     assets_dir = Path(__file__).parent
-    for name in SUIT_PRESETS:
-        out = assets_dir / f"suit_{name}.png"
-        generate_suit_png(out, preset=name)
+    for theme_name, (j, s, t) in THEMES.items():
+        out = assets_dir / f"suit_{theme_name}.png"
+        generate_suit_png(out, jacket=j, shirt=s, tie=t)
         print(f"Generated {out}")

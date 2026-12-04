@@ -9,11 +9,14 @@ final class AppViewModel: ObservableObject {
 
     @Published var cameras: [CameraDeviceInfo] = []
     @Published var selectedCameraID: String?
-    @Published var selectedPreset: SuitPreset = .navy {
-        didSet { controller.selectPreset(selectedPreset) }
-    }
+
+    @Published var selectedTheme: SuitTheme = .executiveNavy
+    @Published var selectedJacket: SuitJacketStyle = .navy { didSet { pushWardrobe() } }
+    @Published var selectedShirt: ShirtStyle = .crispWhite { didSet { pushWardrobe() } }
+    @Published var selectedTie: TieStyle = .burgundy { didSet { pushWardrobe() } }
 
     @Published var enableSuitOverlay = true { didSet { pushSettings() } }
+    @Published var enableArmSleeves = true { didSet { pushSettings() } }
     @Published var enableFaceMesh = true { didSet { pushSettings() } }
     @Published var enableHandOcclusion = true { didSet { pushSettings() } }
     @Published var enableLightingMatch = true { didSet { pushSettings() } }
@@ -24,6 +27,8 @@ final class AppViewModel: ObservableObject {
     @Published var fps: Double = 0.0
     @Published var renderMs: Double = 0.0
     @Published var visionMs: Double = 0.0
+
+    private var isApplyingTheme = false
 
     init() {
         cameras = CameraSessionController.availableCameras()
@@ -36,6 +41,17 @@ final class AppViewModel: ObservableObject {
                 self?.visionMs = visionMs
             }
         }
+    }
+
+    func applyTheme(_ theme: SuitTheme) {
+        isApplyingTheme = true
+        selectedTheme = theme
+        let cfg = theme.config
+        selectedJacket = cfg.jacket
+        selectedShirt = cfg.shirt
+        selectedTie = cfg.tie
+        isApplyingTheme = false
+        pushWardrobe()
     }
 
     func startCamera() {
@@ -53,13 +69,21 @@ final class AppViewModel: ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url, let img = SuitAssets.loadCustomImage(url: url) {
-            controller.renderer?.setSuitImage(img)
+            controller.renderer?.setCustomSuitImage(img)
         }
+    }
+
+    private func pushWardrobe() {
+        guard !isApplyingTheme else { return }
+        controller.updateWardrobe(
+            WardrobeSelection(jacket: selectedJacket, shirt: selectedShirt, tie: selectedTie)
+        )
     }
 
     private func pushSettings() {
         var s = RenderSettings()
         s.enableSuitOverlay = enableSuitOverlay
+        s.enableArmSleeves = enableArmSleeves
         s.enableFaceMesh = enableFaceMesh
         s.enableHandOcclusion = enableHandOcclusion
         s.enableLightingMatch = enableLightingMatch
@@ -108,49 +132,71 @@ struct ContentView: View {
             }
 
             if vm.showControls {
-            Form {
-                Section("Camera") {
-                    Picker("Input", selection: Binding(
-                        get: { vm.selectedCameraID ?? "" },
-                        set: { vm.switchCamera(to: $0.isEmpty ? nil : $0) }
-                    )) {
-                        ForEach(vm.cameras) { cam in
-                            Text(cam.name).tag(cam.id)
+                Form {
+                    Section("Camera") {
+                        Picker("Input", selection: Binding(
+                            get: { vm.selectedCameraID ?? "" },
+                            set: { vm.switchCamera(to: $0.isEmpty ? nil : $0) }
+                        )) {
+                            ForEach(vm.cameras) { cam in
+                                Text(cam.name).tag(cam.id)
+                            }
                         }
                     }
-                }
 
-                Section("Suit & Tie") {
-                    Toggle("Enable Suit Overlay", isOn: $vm.enableSuitOverlay)
-                    Picker("Preset", selection: $vm.selectedPreset) {
-                        ForEach(SuitPreset.allCases) { preset in
-                            Text(preset.rawValue).tag(preset)
+                    Section("10 Preset Themes") {
+                        Toggle("Enable Suit Overlay", isOn: $vm.enableSuitOverlay)
+                        Picker("Theme", selection: Binding(
+                            get: { vm.selectedTheme },
+                            set: { vm.applyTheme($0) }
+                        )) {
+                            ForEach(SuitTheme.allCases) { theme in
+                                Text(theme.rawValue).tag(theme)
+                            }
                         }
                     }
-                    Button("Load Custom PNG...") {
-                        vm.importCustomSuit()
-                    }
-                }
 
-                Section("Fit & Calibration") {
-                    VStack(alignment: .leading) {
-                        Text("Collar Height: \(vm.collarOffset, specifier: "%.2f")")
-                        Slider(value: $vm.collarOffset, in: -0.15...0.15)
+                    Section("Customize Wardrobe") {
+                        Picker("Suit Jacket", selection: $vm.selectedJacket) {
+                            ForEach(SuitJacketStyle.allCases) { jacket in
+                                Text(jacket.rawValue).tag(jacket)
+                            }
+                        }
+                        Picker("Dress Shirt", selection: $vm.selectedShirt) {
+                            ForEach(ShirtStyle.allCases) { shirt in
+                                Text(shirt.rawValue).tag(shirt)
+                            }
+                        }
+                        Picker("Tie", selection: $vm.selectedTie) {
+                            ForEach(TieStyle.allCases) { tie in
+                                Text(tie.rawValue).tag(tie)
+                            }
+                        }
+                        Button("Load Custom Suit PNG...") {
+                            vm.importCustomSuit()
+                        }
                     }
-                    VStack(alignment: .leading) {
-                        Text("Shoulder Width: \(vm.widthScale, specifier: "%.2f")x")
-                        Slider(value: $vm.widthScale, in: 0.75...1.30)
-                    }
-                }
 
-                Section("Apple Neural Engine & Metal") {
-                    Toggle("Jawline & Neck Protection", isOn: $vm.enableFaceMesh)
-                    Toggle("Hand-in-Front Occlusion", isOn: $vm.enableHandOcclusion)
-                    Toggle("Room Lighting Match", isOn: $vm.enableLightingMatch)
+                    Section("Fit & Calibration") {
+                        VStack(alignment: .leading) {
+                            Text("Collar Height: \(vm.collarOffset, specifier: "%.2f")")
+                            Slider(value: $vm.collarOffset, in: -0.15...0.15)
+                        }
+                        VStack(alignment: .leading) {
+                            Text("Shoulder Width: \(vm.widthScale, specifier: "%.2f")x")
+                            Slider(value: $vm.widthScale, in: 0.75...1.30)
+                        }
+                    }
+
+                    Section("Tracking & Occlusion") {
+                        Toggle("Cover Arms with Sleeves", isOn: $vm.enableArmSleeves)
+                        Toggle("Jawline & Neck Protection", isOn: $vm.enableFaceMesh)
+                        Toggle("Raised-Hand Occlusion", isOn: $vm.enableHandOcclusion)
+                        Toggle("Room Lighting Match", isOn: $vm.enableLightingMatch)
+                    }
                 }
-            }
-            .formStyle(.grouped)
-            .frame(minWidth: 280, maxWidth: 320)
+                .formStyle(.grouped)
+                .frame(minWidth: 300, maxWidth: 340)
             }
         }
         .onAppear {

@@ -10,24 +10,28 @@ public struct RenderSettings: Sendable {
     public var widthScale: Double = 1.0
     public var enableFaceMesh: Bool = true
     public var enableHandOcclusion: Bool = true
+    public var enableArmSleeves: Bool = true
     public var enableLightingMatch: Bool = true
     public var enableSuitOverlay: Bool = true
 
     public init() {}
 }
 
-/// Zero-copy Metal + CoreImage GPU compositor for the suit overlay, occlusion, and lighting match.
+/// Zero-copy Metal + CoreImage GPU compositor for suit, articulated arm sleeves, occlusion, and lighting match.
 public final class MetalSuitRenderer: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     public let ciContext: CIContext
 
+    private let assetLock = NSLock()
     private var suitImage: CIImage
+    private var wardrobe: WardrobeSelection
 
-    public init?(initialPreset: SuitPreset = .navy) {
+    public init?(initialTheme: SuitTheme = .executiveNavy) {
+        let initialWardrobe = WardrobeSelection(theme: initialTheme)
         guard let dev = MTLCreateSystemDefaultDevice(),
               let queue = dev.makeCommandQueue(),
-              let suit = SuitAssets.makePresetImage(initialPreset)
+              let suit = SuitAssets.makeSuitImage(wardrobe: initialWardrobe)
         else {
             return nil
         }
@@ -37,14 +41,25 @@ public final class MetalSuitRenderer: @unchecked Sendable {
             .cacheIntermediates: false,
             .priorityRequestLow: false,
         ])
+        self.wardrobe = initialWardrobe
         self.suitImage = suit
     }
 
-    public func setSuitImage(_ image: CIImage) {
-        suitImage = image
+    public func setWardrobe(_ newWardrobe: WardrobeSelection) {
+        guard let img = SuitAssets.makeSuitImage(wardrobe: newWardrobe) else { return }
+        assetLock.lock()
+        wardrobe = newWardrobe
+        suitImage = img
+        assetLock.unlock()
     }
 
-    /// Composite the suit & tie onto `frameImage` entirely on the Apple Silicon GPU.
+    public func setCustomSuitImage(_ image: CIImage) {
+        assetLock.lock()
+        suitImage = image
+        assetLock.unlock()
+    }
+
+    /// Composite the suit, articulated sleeves, and tie onto `frameImage` on the Apple Silicon GPU.
     public func compose(
         frameImage: CIImage,
         tracking: TrackingOutput,
@@ -54,8 +69,13 @@ public final class MetalSuitRenderer: @unchecked Sendable {
             return frameImage
         }
 
+        assetLock.lock()
+        let currentSuit = suitImage
+        let currentWardrobe = wardrobe
+        assetLock.unlock()
+
         let extent = frameImage.extent
-        let suitSize = suitImage.extent.size
+        let suitSize = currentSuit.extent.size
         let placement = SuitGeometry.computePlacement(
             suitSize: suitSize,
             subject: subject,
@@ -63,21 +83,32 @@ public final class MetalSuitRenderer: @unchecked Sendable {
             widthScale: settings.widthScale
         )
 
-        var warpedSuit = suitImage.transformed(by: placement.affineTransform)
+        var fullSuitLayer = currentSuit.transformed(by: placement.affineTransform)
+
+        // Render articulated sleeves covering upper arms + forearms + shirt cuffs
+        if settings.enableArmSleeves && !placement.arms.isEmpty,
+           let sleevesCI = renderSleeves(
+               extent: extent,
+               arms: placement.arms,
+               shoulderWidth: placement.shoulderWidth,
+               widthScale: settings.widthScale,
+               wardrobe: currentWardrobe
+           )
+        {
+            fullSuitLayer = fullSuitLayer.composited(over: sleevesCI)
+        }
 
         if settings.enableLightingMatch {
-            warpedSuit = matchLighting(
-                suit: warpedSuit,
+            fullSuitLayer = matchLighting(
+                suit: fullSuitLayer,
                 frame: frameImage,
                 faceCenter: subject.faceCenter,
                 radius: max(22, placement.shoulderWidth * 0.18)
             )
         }
 
-        // Suit placed on top of background/t-shirt
-        let suitOverFrame = warpedSuit.composited(over: frameImage)
+        let suitOverFrame = fullSuitLayer.composited(over: frameImage)
 
-        // Foreground occlusion mask: white (1.0) keeps real head/jaw/neck/hands in front of suit
         let occlusionMask = buildOcclusionMask(
             extent: extent,
             subject: subject,
@@ -94,7 +125,6 @@ public final class MetalSuitRenderer: @unchecked Sendable {
         return (blendFilter.outputImage ?? suitOverFrame).cropped(to: extent)
     }
 
-    /// Render a composed `CIImage` into an `MTLTexture` using Metal command buffer.
     public func render(_ image: CIImage, to texture: MTLTexture, commandBuffer: MTLCommandBuffer) {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bounds = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
@@ -112,6 +142,86 @@ public final class MetalSuitRenderer: @unchecked Sendable {
         destination.isFlipped = true
 
         _ = try? ciContext.startTask(toRender: scaled, from: bounds, to: destination, at: .zero)
+    }
+
+    private func renderSleeves(
+        extent: CGRect,
+        arms: [ArmChain],
+        shoulderWidth: CGFloat,
+        widthScale: CGFloat,
+        wardrobe: WardrobeSelection
+    ) -> CIImage? {
+        let w = Int(extent.width)
+        let h = Int(extent.height)
+        guard w > 0, h > 0,
+              let ctx = CGContext(
+                  data: nil,
+                  width: w,
+                  height: h,
+                  bitsPerComponent: 8,
+                  bytesPerRow: w * 4,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else {
+            return nil
+        }
+
+        let jacketColor = wardrobe.jacket.baseColor.cgColor
+        let cuffColor = wardrobe.shirt.baseColor.cgColor
+        let shR = shoulderWidth * 0.21 * widthScale
+        let elR = shoulderWidth * 0.165 * widthScale
+        let wrR = shoulderWidth * 0.125 * widthScale
+
+        for arm in arms {
+            // Upper arm (shoulder -> elbow)
+            drawTaperedLimb(ctx, from: arm.shoulder, to: arm.elbow, r1: shR, r2: elR, color: jacketColor)
+
+            // Forearm (elbow -> just before wrist) + crisp shirt cuff
+            if let wrist = arm.wrist {
+                let sleeveEnd = CGPoint(
+                    x: arm.elbow.x + (wrist.x - arm.elbow.x) * 0.90,
+                    y: arm.elbow.y + (wrist.y - arm.elbow.y) * 0.90
+                )
+                let cuffEnd = CGPoint(
+                    x: arm.elbow.x + (wrist.x - arm.elbow.x) * 0.97,
+                    y: arm.elbow.y + (wrist.y - arm.elbow.y) * 0.97
+                )
+                drawTaperedLimb(ctx, from: sleeveEnd, to: cuffEnd, r1: wrR * 0.94, r2: wrR * 0.90, color: cuffColor)
+                drawTaperedLimb(ctx, from: arm.elbow, to: sleeveEnd, r1: elR, r2: wrR, color: jacketColor)
+            }
+        }
+
+        guard let cg = ctx.makeImage() else { return nil }
+        return CIImage(cgImage: cg)
+    }
+
+    private func drawTaperedLimb(
+        _ ctx: CGContext,
+        from p1: CGPoint,
+        to p2: CGPoint,
+        r1: CGFloat,
+        r2: CGFloat,
+        color: CGColor
+    ) {
+        let dx = p2.x - p1.x
+        let dy = p2.y - p1.y
+        let len = hypot(dx, dy)
+        guard len > 2 else { return }
+        let nx = -dy / len
+        let ny = dx / len
+
+        ctx.setFillColor(color)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: p1.x + nx * r1, y: p1.y + ny * r1))
+        ctx.addLine(to: CGPoint(x: p2.x + nx * r2, y: p2.y + ny * r2))
+        ctx.addLine(to: CGPoint(x: p2.x - nx * r2, y: p2.y - ny * r2))
+        ctx.addLine(to: CGPoint(x: p1.x - nx * r1, y: p1.y - ny * r1))
+        ctx.closePath()
+        ctx.fillPath()
+
+        ctx.fillEllipse(in: CGRect(x: p1.x - r1, y: p1.y - r1, width: r1 * 2, height: r1 * 2))
+        ctx.fillEllipse(in: CGRect(x: p2.x - r2, y: p2.y - r2, width: r2 * 2, height: r2 * 2))
     }
 
     private func fitImage(_ image: CIImage, into target: CGRect) -> CIImage {
@@ -199,7 +309,7 @@ public final class MetalSuitRenderer: @unchecked Sendable {
         ctx.setFillColor(gray: 0.0, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
-        // 1. Head & jaw protection polygon (everything ABOVE jawline stays in front of suit)
+        // 1. Head & jaw protection polygon
         ctx.setFillColor(gray: 1.0, alpha: 1.0)
         if subject.jawContour.count >= 5 {
             ctx.beginPath()
@@ -221,7 +331,7 @@ public final class MetalSuitRenderer: @unchecked Sendable {
             ctx.fill(CGRect(x: 0, y: cutY, width: CGFloat(w), height: CGFloat(h) - cutY))
         }
 
-        // 2. Natural neck column ellipse so neck meets shirt collar cleanly
+        // 2. Natural neck column ellipse
         let neckW = max(12.0, placement.shoulderWidth * 0.16)
         let neckH = max(12.0, placement.shoulderWidth * 0.17)
         let neckRect = CGRect(
@@ -232,10 +342,10 @@ public final class MetalSuitRenderer: @unchecked Sendable {
         )
         ctx.fillEllipse(in: neckRect)
 
-        // 3. Hand occlusion circles when hands/wrists are raised in front of torso
+        // 3. Tight finger-only occlusion ONLY when hand is raised over torso (never big wrist holes!)
         if enableHandOcclusion {
-            let handR = max(20.0, placement.shoulderWidth * 0.22)
-            for hand in subject.handPoints where hand.y < placement.collarTopY + 40 {
+            let handR = max(14.0, placement.shoulderWidth * 0.115)
+            for hand in placement.raisedHandCenters {
                 let r = CGRect(x: hand.x - handR, y: hand.y - handR, width: handR * 2, height: handR * 2)
                 ctx.fillEllipse(in: r)
             }
@@ -246,7 +356,6 @@ public final class MetalSuitRenderer: @unchecked Sendable {
         }
         var maskCI = CIImage(cgImage: maskCG)
 
-        // Intersect with ANE person segmentation mask so background stays behind suit
         if let segBuffer = segmentationBuffer {
             let segW = CGFloat(CVPixelBufferGetWidth(segBuffer))
             let segH = CGFloat(CVPixelBufferGetHeight(segBuffer))
@@ -265,7 +374,7 @@ public final class MetalSuitRenderer: @unchecked Sendable {
 
         return maskCI
             .clampedToExtent()
-            .applyingGaussianBlur(sigma: 4.5)
+            .applyingGaussianBlur(sigma: 4.0)
             .cropped(to: extent)
     }
 }

@@ -1,12 +1,15 @@
-"""Unit tests for OneEuroFilter and suit affine placement geometry."""
+"""Unit tests for OneEuroFilter, suit placement, articulated sleeves, and themes."""
 
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "assets"))
 
 from filters import OneEuroFilter, compute_suit_placement
+from generate_suit import THEMES
 
 
 class TestFilters(unittest.TestCase):
@@ -16,7 +19,6 @@ class TestFilters(unittest.TestCase):
         for i in range(20):
             noisy = 100.0 + (4.0 if i % 2 == 0 else -4.0)
             outputs.append(f.filter(noisy, i * (1.0 / 30.0)))
-        # Filtered variance should be well below input +/-4 oscillation
         self.assertLess(max(abs(v - 100.0) for v in outputs[5:]), 3.5)
 
     def test_one_euro_tracks_step_without_blowup(self) -> None:
@@ -29,17 +31,23 @@ class TestFilters(unittest.TestCase):
         self.assertGreater(val, 185.0)
         self.assertLessEqual(val, 200.1)
 
-    def test_suit_placement_respects_chin_bound(self) -> None:
+    def test_suit_placement_sleeves_and_raised_hand(self) -> None:
         placement = compute_suit_placement(
             suit_size=(1000, 860),
             left_shoulder=(400.0, 420.0),
             right_shoulder=(880.0, 420.0),
+            left_elbow=(350.0, 560.0),
+            right_elbow=(930.0, 560.0),
+            left_wrist=(390.0, 680.0),   # Resting low (no cutout)
+            right_wrist=(740.0, 460.0),  # Raised in chest zone (tight hand center)
             chin_point=(640.0, 395.0),
         )
-        # Collar must stay safely below chin
         self.assertGreater(placement.collar_top_y, 395.0)
-        self.assertEqual(placement.src_points.shape, (3, 2))
-        self.assertEqual(placement.dst_points.shape, (3, 2))
+        self.assertEqual(len(placement.arms), 2)
+        self.assertEqual(len(placement.raised_hand_centers), 1)
+
+    def test_ten_themes_defined(self) -> None:
+        self.assertEqual(len(THEMES), 10)
 
 
 if __name__ == "__main__":

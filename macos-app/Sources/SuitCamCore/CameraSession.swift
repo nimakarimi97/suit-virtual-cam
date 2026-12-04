@@ -37,7 +37,7 @@ public final class CameraSessionController: NSObject, @unchecked Sendable {
     private var outputBufferPool: CVPixelBufferPool?
 
     public override init() {
-        self.renderer = MetalSuitRenderer(initialPreset: .navy)
+        self.renderer = MetalSuitRenderer(initialTheme: .executiveNavy)
         super.init()
     }
 
@@ -56,10 +56,8 @@ public final class CameraSessionController: NSObject, @unchecked Sendable {
         stateLock.unlock()
     }
 
-    public func selectPreset(_ preset: SuitPreset) {
-        if let img = SuitAssets.makePresetImage(preset) {
-            renderer?.setSuitImage(img)
-        }
+    public func updateWardrobe(_ wardrobe: WardrobeSelection) {
+        renderer?.setWardrobe(wardrobe)
     }
 
     public func start(deviceID: String? = nil) {
