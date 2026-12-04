@@ -126,16 +126,16 @@ public enum TieStyle: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum SuitTheme: String, CaseIterable, Identifiable, Sendable {
-    case executiveNavy = "1. Executive Navy"
-    case wallStreetCharcoal = "2. Wall Street Charcoal"
-    case classicBlackTie = "3. Classic Black"
-    case boardroomMidnight = "4. Boardroom Midnight"
-    case modernMonochrome = "5. Modern Monochrome"
-    case savileRowSlate = "6. Savile Row Slate"
-    case siliconValleySmart = "7. Silicon Valley Smart"
-    case warmEspresso = "8. Warm Espresso"
-    case britishRacingGreen = "9. British Racing Green"
-    case summerRiviera = "10. Summer Riviera"
+    case executiveNavy = "Executive Navy"
+    case wallStreetCharcoal = "Wall Street Charcoal"
+    case classicBlackTie = "Classic Black"
+    case boardroomMidnight = "Boardroom Midnight"
+    case modernMonochrome = "Modern Monochrome"
+    case savileRowSlate = "Savile Row Slate"
+    case siliconValleySmart = "Silicon Valley Smart"
+    case warmEspresso = "Warm Espresso"
+    case britishRacingGreen = "British Racing Green"
+    case summerRiviera = "Summer Riviera"
 
     public var id: String { rawValue }
 

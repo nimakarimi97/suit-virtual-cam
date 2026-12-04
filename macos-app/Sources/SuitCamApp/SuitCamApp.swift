@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import SuitCamCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -28,11 +29,22 @@ final class AppViewModel: ObservableObject {
     @Published var renderMs: Double = 0.0
     @Published var visionMs: Double = 0.0
 
+    let themePreviews: [SuitTheme: NSImage]
+
     private var isApplyingTheme = false
 
     init() {
-        cameras = CameraSessionController.availableCameras()
-        selectedCameraID = cameras.first?.id
+        let availableCameras = CameraSessionController.availableCameras()
+        cameras = availableCameras
+        selectedCameraID = availableCameras.first?.id
+        let context = CIContext()
+        themePreviews = Dictionary(uniqueKeysWithValues: SuitTheme.allCases.compactMap { theme in
+            guard let suit = SuitAssets.makeSuitImage(wardrobe: WardrobeSelection(theme: theme)),
+                  let cgImage = context.createCGImage(suit, from: suit.extent) else {
+                return nil
+            }
+            return (theme, NSImage(cgImage: cgImage, size: NSSize(width: 160, height: 138)))
+        })
 
         controller.onMetricsUpdate = { [weak self] fps, renderMs, visionMs in
             Task { @MainActor [weak self] in
@@ -144,14 +156,46 @@ struct ContentView: View {
                         }
                     }
 
-                    Section("10 Preset Themes") {
+                    Section("Suit Looks") {
                         Toggle("Enable Suit Overlay", isOn: $vm.enableSuitOverlay)
-                        Picker("Theme", selection: Binding(
-                            get: { vm.selectedTheme },
-                            set: { vm.applyTheme($0) }
-                        )) {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                             ForEach(SuitTheme.allCases) { theme in
-                                Text(theme.rawValue).tag(theme)
+                                Button {
+                                    vm.applyTheme(theme)
+                                } label: {
+                                    VStack(spacing: 5) {
+                                        if let preview = vm.themePreviews[theme] {
+                                            Image(nsImage: preview)
+                                                .resizable()
+                                                .scaledToFit()
+                                                .frame(height: 76)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.horizontal, 4)
+                                        } else {
+                                            Image(systemName: "person.crop.square")
+                                                .resizable()
+                                                .scaledToFit()
+                                                .frame(height: 76)
+                                                .frame(maxWidth: .infinity)
+                                        }
+                                        Text(theme.rawValue)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .padding(8)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .strokeBorder(
+                                                vm.selectedTheme == theme ? Color.accentColor : .clear,
+                                                lineWidth: 2
+                                            )
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(theme.rawValue)
+                                .accessibilityAddTraits(vm.selectedTheme == theme ? .isSelected : [])
                             }
                         }
                     }
