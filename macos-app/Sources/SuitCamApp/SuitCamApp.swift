@@ -19,6 +19,7 @@ final class AppViewModel: ObservableObject {
     @Published var enableLightingMatch = true { didSet { pushSettings() } }
     @Published var collarOffset: Double = 0.0 { didSet { pushSettings() } }
     @Published var widthScale: Double = 1.0 { didSet { pushSettings() } }
+    @Published var showControls: Bool = true
 
     @Published var fps: Double = 0.0
     @Published var renderMs: Double = 0.0
@@ -78,18 +79,35 @@ struct ContentView: View {
                     .frame(minWidth: 720, minHeight: 450)
                     .background(Color.black)
 
-                HStack(spacing: 12) {
-                    Label(String(format: "%.1f FPS", vm.fps), systemImage: "gauge.with.dots.needle.67percent")
-                    Text(String(format: "GPU: %.1f ms", vm.renderMs))
-                    Text(String(format: "ANE Vision: %.1f ms", vm.visionMs))
+                HStack {
+                    if vm.showControls {
+                        HStack(spacing: 12) {
+                            Label(String(format: "%.1f FPS", vm.fps), systemImage: "gauge.with.dots.needle.67percent")
+                            Text(String(format: "GPU: %.1f ms", vm.renderMs))
+                            Text(String(format: "ANE Vision: %.1f ms", vm.visionMs))
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                    Spacer()
+
+                    Button {
+                        vm.showControls.toggle()
+                    } label: {
+                        Image(systemName: vm.showControls ? "sidebar.right" : "slider.horizontal.3")
+                            .padding(8)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(vm.showControls ? "Clean Feed (Hide Controls)" : "Show Controls")
                 }
-                .font(.system(.caption, design: .monospaced))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
                 .padding(12)
             }
 
+            if vm.showControls {
             Form {
                 Section("Camera") {
                     Picker("Input", selection: Binding(
@@ -133,6 +151,7 @@ struct ContentView: View {
             }
             .formStyle(.grouped)
             .frame(minWidth: 280, maxWidth: 320)
+            }
         }
         .onAppear {
             vm.startCamera()

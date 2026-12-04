@@ -2,18 +2,28 @@
 
 Built with **Swift 6 + SwiftUI + Metal + CoreImage + Apple Vision (Neural Engine)**.
 
-## Architecture Highlights
-- **Apple Neural Engine (`VisionTracker`)**: Runs `VNDetectHumanBodyPoseRequest`, `VNDetectFaceLandmarksRequest` (chin/jawline contour), and `VNGeneratePersonSegmentationRequest` asynchronously without blocking camera frames.
-- **Zero-Copy GPU Compositing (`MetalSuitRenderer`)**: Uses `MTLDevice` and `CIContext(mtlDevice:)` to warp the suit, apply chin/neck & raised-hand occlusion masks, match room lighting via `CIAreaAverage`, and present directly to `MTKView`.
-- **One-Euro Filter (`OneEuroFilter`)**: Eliminates jitter when still while keeping near-zero lag during fast movement.
-- **CoreMediaIO Camera Extension (`CameraExtension/SuitCamExtension.swift`)**: Ready-to-sign `CMIOExtensionProviderSource` for registering **"SuitCam Virtual Camera"** system-wide in Xcode.
+## How to Use in Microsoft Teams & Google Meet
 
-## Build & Run (Swift CLI)
+### 1. Run `SuitCam.app` (or install from `SuitCam-AppleSilicon.dmg`)
+* Open `dist/SuitCam-AppleSilicon.dmg`, drag **SuitCam** into **Applications**, and launch it.
+* Grant macOS Camera permission when prompted.
+* Use the sidebar to pick your suit (`Navy` / `Charcoal` / custom PNG) and fine-tune **Collar Height** and **Shoulder Width**.
+* Click the **sidebar icon** in the top-right of the video to switch to a **Clean Feed** (hides controls & metrics).
+
+### 2. Send `SuitCam` to Teams / Google Meet
+Because registering a native macOS `CMIOExtension` Virtual Camera requires full Xcode + Apple Developer signing, you have two ways to route the video into Teams/Meet:
+* **No Xcode required (works today via OBS):**
+  1. Install OBS: `brew install --cask obs`
+  2. In OBS, add a **macOS Screen Capture** (or **Window Capture**) source targeting the **SuitCam** window (with Clean Feed enabled).
+  3. Click **Start Virtual Camera** in OBS.
+  4. In **Microsoft Teams** (*Settings → Devices → Camera*) or **Google Meet** (*Settings → Video → Camera*), select **OBS Virtual Camera**.
+* **Native System Extension (Xcode + Apple Developer ID):**
+  * Add `CameraExtension/SuitCamExtension.swift` to a macOS Camera Extension target in Xcode with App Group `group.com.suitcam.shared` so **SuitCam Virtual Camera** appears directly without OBS.
+
+## Build & Package DMG from Source
 ```bash
 cd macos-app
-swift test
-swift run SuitCamApp
+swift run -c release SuitCamVerify
+./scripts/package_dmg.sh
 ```
-
-> **Note on Camera Permissions:** On first launch from Terminal, macOS prompts for Camera permission for your terminal app.
-> **Note on System Extension:** Installing a `CMIOExtension` requires full Xcode and an Apple Developer Team signing identity (add `CameraExtension/SuitCamExtension.swift` to a macOS Camera Extension target in Xcode with an App Group capability).
+This outputs `dist/SuitCam.app` and `dist/SuitCam-AppleSilicon.dmg`.
