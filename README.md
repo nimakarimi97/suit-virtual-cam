@@ -91,6 +91,7 @@ plus the 10 `--theme` combinations and `--jacket/--shirt/--tie` overrides.
 - [Benchmarks & manual test checklist](docs/BENCHMARKS.md)
 - [Third-party licenses](docs/THIRD_PARTY_LICENSES.md)
 - [Windows packaging](packaging/windows/README_WINDOWS.md)
+- [CI/CD and PR review bot](docs/CI_CD.md)
 
 ## Ethical use
 For personal presentation convenience only — not for deceiving anyone where
