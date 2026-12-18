@@ -1,0 +1,77 @@
+name: PR review bot
+
+# Deterministic review bot: runs tests + synthetic benchmark, classifies the
+# diff, flags risky areas, and upserts one comment on the PR.
+# No external AI service or API key. Logic: tools/pr_review_bot.py
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: review
+    runs-on: ubuntu-latest
+    # Fork PRs get a read-only token and cannot comment; CI still covers them.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install test dependencies
+        run: pip install numpy pillow opencv-python-headless ruff
+      - name: Lint
+        id: lint
+        continue-on-error: true
+        run: ruff check src assets tools tests
+      - name: Unit tests
+        id: tests
+        continue-on-error: true
+        run: python -m unittest discover -s tests -v
+      - name: Synthetic benchmark
+        continue-on-error: true
+        run: python tools/benchmark.py --frames 30 | tee benchmark.txt
+      - name: Build review report
+        run: |
+          python tools/pr_review_bot.py \
+            --base "origin/${{ github.base_ref }}" \
+            --head HEAD \
+            --tests-status "${{ steps.tests.outcome }}" \
+            --benchmark-file benchmark.txt \
+            --out pr-review-report.md
+          cat pr-review-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upsert PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('pr-review-report.md', 'utf8');
+            const marker = '<!-- suit-virtual-cam-pr-review-bot -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(
+              github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment(
+                { owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment(
+                { owner, repo, issue_number, body });
+            }
+      - name: Fail if tests failed
+        if: steps.tests.outcome == 'failure' || steps.lint.outcome == 'failure'
+        run: |
+          echo "Lint or unit tests failed; see the bot comment and logs above."
+          exit 1
