@@ -1,0 +1,107 @@
+"""Unit tests for matte, hand mask, fade, lighting, sleeves (no camera)."""
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from compositing import (  # noqa: E402
+    FadeController,
+    LightingMatcher,
+    TemporalMatte,
+    hand_foreground_mask,
+    refine_person_matte,
+    render_shaded_sleeves,
+)
+from filters import ArmChain  # noqa: E402
+
+
+def _synthetic_hand(cx=320, cy=240, scale=60):
+    """21 landmarks: wrist + 5 finger chains fanning upward."""
+    pts = [(cx, cy)]
+    for finger in range(5):
+        dx = (finger - 2) * scale * 0.32
+        for joint in range(1, 5):
+            pts.append((cx + dx * joint / 2.2, cy - scale * joint / 3.2))
+    return pts
+
+
+class TestFade(unittest.TestCase):
+    def test_fades_in_and_out_without_pop(self):
+        fade = FadeController(fade_in_s=0.3, fade_out_s=0.6)
+        fade.update(True, 0.0)
+        self.assertAlmostEqual(fade.update(True, 0.15), 0.5, places=2)
+        self.assertEqual(fade.update(True, 0.45), 1.0)
+        mid = fade.update(False, 0.75)
+        self.assertTrue(0.4 < mid < 0.6)
+        self.assertEqual(fade.update(False, 1.5), 0.0)
+
+
+class TestMatte(unittest.TestCase):
+    def test_refine_matte_smoothstep(self):
+        seg = np.zeros((100, 100), dtype=np.float32)
+        seg[25:75, 25:75] = 1.0
+        matte = refine_person_matte(seg, (100, 100))
+        self.assertGreater(matte[50, 50], 0.95)
+        self.assertLess(matte[2, 2], 0.05)
+        self.assertTrue(((matte >= 0) & (matte <= 1)).all())
+
+    def test_temporal_matte_reduces_flicker(self):
+        tm = TemporalMatte(alpha=0.5)
+        a = np.full((10, 10), 0.4, dtype=np.float32)
+        b = np.full((10, 10), 0.6, dtype=np.float32)
+        tm.update(a)
+        out = tm.update(b)
+        self.assertTrue((out > 0.4).all() and (out < 0.6).all())
+
+
+class TestHandMask(unittest.TestCase):
+    def test_all_fingertips_covered(self):
+        hand = _synthetic_hand()
+        mask = hand_foreground_mask((480, 640), [hand], dilation_px=6)
+        for idx in (4, 8, 12, 16, 20):
+            x, y = hand[idx]
+            self.assertGreater(mask[int(y), int(x)], 0.9, f"fingertip {idx} clipped")
+
+    def test_two_hands_and_empty(self):
+        mask = hand_foreground_mask(
+            (480, 640), [_synthetic_hand(160, 300), _synthetic_hand(480, 300)])
+        self.assertGreater(mask.sum(), 1000)
+        self.assertEqual(hand_foreground_mask((100, 100), []).sum(), 0)
+
+
+class TestLighting(unittest.TestCase):
+    def test_gain_moves_toward_bright_scene(self):
+        matcher = LightingMatcher(smoothing=0.5)
+        bright = np.full((200, 200, 3), 230, dtype=np.uint8)
+        for _ in range(10):
+            est = matcher.update(bright, (100, 100), radius=60)
+        self.assertGreater(est.gain, 1.1)
+        dark = np.full((200, 200, 3), 40, dtype=np.uint8)
+        for _ in range(20):
+            est = matcher.update(dark, (100, 100), radius=60)
+        self.assertLess(est.gain, 0.9)
+
+
+class TestSleeves(unittest.TestCase):
+    def test_sleeve_and_cuff_rendered_with_shading(self):
+        arms = [ArmChain(shoulder=(200.0, 150.0), elbow=(170.0, 320.0),
+                         wrist=(230.0, 450.0))]
+        out = render_shaded_sleeves((540, 640), arms, 300.0,
+                                    jacket_bgr=(62, 34, 22), cuff_bgr=(245, 245, 245))
+        alpha = out[:, :, 3]
+        self.assertGreater((alpha > 200).sum(), 5000)
+        # Cuff (bright) present near the wrist end of the forearm.
+        near_wrist = out[420:460, 205:260]
+        self.assertGreater(near_wrist[:, :, 0].max(), 180)
+        # Shading: sleeve is not one flat color.
+        sleeve_px = out[alpha > 200][:, 0]
+        self.assertGreater(sleeve_px.std(), 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
