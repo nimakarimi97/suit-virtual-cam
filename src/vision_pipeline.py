@@ -10,13 +10,14 @@ overlay and benchmark tool.
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
 from compositing import (
@@ -38,27 +39,92 @@ JAW_CONTOUR_IDX = [
     377, 400, 378, 379, 365, 397, 288, 361, 323, 454,
 ]
 
-MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+def _default_models_dir() -> Path:
+    """Resolve a writable directory for downloaded MediaPipe model bundles."""
+    if getattr(sys, "frozen", False):
+        candidate = Path(sys.executable).resolve().parent / "models"
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_test"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+            return candidate
+        except OSError:
+            return Path.home() / ".cache" / "suit-virtual-cam" / "models"
+    return Path(__file__).resolve().parent.parent / "models"
+
+
+MODELS_DIR = _default_models_dir()
 _MODEL_BASE = "https://storage.googleapis.com/mediapipe-models"
 POSE_MODEL_URL = f"{_MODEL_BASE}/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
 FACE_MODEL_URL = f"{_MODEL_BASE}/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
 HAND_MODEL_URL = f"{_MODEL_BASE}/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 
 
-def _ensure_model(filename: str, url: str) -> Path:
-    """Download a model once; verify it is non-trivial and record its hash."""
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    path = MODELS_DIR / filename
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_valid_model_file(path: Path, sha_path: Path, expected_sha256: str | None = None) -> bool:
     if not path.exists() or path.stat().st_size < 100_000:
-        print(f"Downloading MediaPipe model {filename}...")
-        tmp = path.with_suffix(".tmp")
-        urllib.request.urlretrieve(url, tmp)
+        return False
+    if not zipfile.is_zipfile(path):
+        return False
+    actual = _file_sha256(path)
+    if expected_sha256 is not None and actual != expected_sha256.lower():
+        return False
+    if sha_path.exists():
+        recorded = sha_path.read_text(encoding="utf-8", errors="replace").strip().lower()
+        if recorded and actual != recorded:
+            return False
+    else:
+        sha_path.write_text(actual + "\n", encoding="utf-8")
+    return True
+
+
+def _ensure_model(
+    filename: str,
+    url: str,
+    expected_sha256: str | None = None,
+    models_dir: Path | None = None,
+) -> Path:
+    """Download a model once; verify archive integrity and SHA-256 sidecar."""
+    target_dir = models_dir if models_dir is not None else MODELS_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = target_dir / filename
+    sha_path = target_dir / f"{filename}.sha256"
+    if _is_valid_model_file(path, sha_path, expected_sha256=expected_sha256):
+        return path
+
+    print(f"Downloading MediaPipe model {filename}...")
+    tmp = path.with_suffix(".tmp")
+    hasher = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(url, timeout=30.0) as resp, tmp.open("wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                out.write(chunk)
         if tmp.stat().st_size < 100_000:
-            tmp.unlink(missing_ok=True)
             raise RuntimeError(f"Downloaded model {filename} looks truncated")
+        if not zipfile.is_zipfile(tmp):
+            raise RuntimeError(f"Downloaded model {filename} is not a valid task archive")
+        digest = hasher.hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256.lower():
+            raise RuntimeError(
+                f"Downloaded model {filename} checksum mismatch: {digest} != {expected_sha256.lower()}"
+            )
         tmp.replace(path)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        (MODELS_DIR / f"{filename}.sha256").write_text(digest + "\n", encoding="utf-8")
+        sha_path.write_text(digest + "\n", encoding="utf-8")
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -97,50 +163,59 @@ class SuitVisionPipeline:
         self.config = config or PipelineConfig()
         self.last_metrics = FrameMetrics()
 
+        import mediapipe as mp
         from mediapipe.tasks import python as mp_python
         from mediapipe.tasks.python import vision
 
+        self._mp = mp
         self._vision = vision
-        pose_path = _ensure_model("pose_landmarker_lite.task", POSE_MODEL_URL)
-        self._pose = vision.PoseLandmarker.create_from_options(
-            vision.PoseLandmarkerOptions(
-                base_options=mp_python.BaseOptions(model_asset_path=str(pose_path)),
-                running_mode=vision.RunningMode.VIDEO,
-                num_poses=1,
-                min_pose_detection_confidence=0.45,
-                min_pose_presence_confidence=0.45,
-                min_tracking_confidence=0.45,
-                output_segmentation_masks=True,
-            )
-        )
-
+        self._pose = None
         self._face = None
-        if self.config.enable_face_mesh:
-            face_path = _ensure_model("face_landmarker.task", FACE_MODEL_URL)
-            self._face = vision.FaceLandmarker.create_from_options(
-                vision.FaceLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(face_path)),
+        self._hands = None
+        self._last_layer: tuple[np.ndarray, np.ndarray] | None = None  # (bgr, alpha)
+
+        try:
+            pose_path = _ensure_model("pose_landmarker_lite.task", POSE_MODEL_URL)
+            self._pose = vision.PoseLandmarker.create_from_options(
+                vision.PoseLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_buffer=pose_path.read_bytes()),
                     running_mode=vision.RunningMode.VIDEO,
-                    num_faces=1,
-                    min_face_detection_confidence=0.45,
-                    min_face_presence_confidence=0.45,
+                    num_poses=1,
+                    min_pose_detection_confidence=0.45,
+                    min_pose_presence_confidence=0.45,
                     min_tracking_confidence=0.45,
+                    output_segmentation_masks=True,
                 )
             )
 
-        self._hands = None
-        if self.config.enable_hands and self.config.enable_hand_occlusion:
-            hand_path = _ensure_model("hand_landmarker.task", HAND_MODEL_URL)
-            self._hands = vision.HandLandmarker.create_from_options(
-                vision.HandLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(hand_path)),
-                    running_mode=vision.RunningMode.VIDEO,
-                    num_hands=2,
-                    min_hand_detection_confidence=0.4,
-                    min_hand_presence_confidence=0.4,
-                    min_tracking_confidence=0.4,
+            if self.config.enable_face_mesh:
+                face_path = _ensure_model("face_landmarker.task", FACE_MODEL_URL)
+                self._face = vision.FaceLandmarker.create_from_options(
+                    vision.FaceLandmarkerOptions(
+                        base_options=mp_python.BaseOptions(model_asset_buffer=face_path.read_bytes()),
+                        running_mode=vision.RunningMode.VIDEO,
+                        num_faces=1,
+                        min_face_detection_confidence=0.45,
+                        min_face_presence_confidence=0.45,
+                        min_tracking_confidence=0.45,
+                    )
                 )
-            )
+
+            if self.config.enable_hands and self.config.enable_hand_occlusion:
+                hand_path = _ensure_model("hand_landmarker.task", HAND_MODEL_URL)
+                self._hands = vision.HandLandmarker.create_from_options(
+                    vision.HandLandmarkerOptions(
+                        base_options=mp_python.BaseOptions(model_asset_buffer=hand_path.read_bytes()),
+                        running_mode=vision.RunningMode.VIDEO,
+                        num_hands=2,
+                        min_hand_detection_confidence=0.4,
+                        min_hand_presence_confidence=0.4,
+                        min_tracking_confidence=0.4,
+                    )
+                )
+        except Exception:
+            self.close()
+            raise
 
         self._start_ms = int(time.monotonic() * 1000)
         self._last_ts_ms = -1
@@ -161,22 +236,55 @@ class SuitVisionPipeline:
         self._fade = FadeController()
         self._lighting = LightingMatcher()
         self._temporal_matte = TemporalMatte()
-        self._last_layer: tuple[np.ndarray, np.ndarray] | None = None  # (bgr, alpha)
         self._cached_jaw: np.ndarray | None = None
         self._cached_chin: tuple[float, float] | None = None
+        self._cached_face_center: tuple[float, float] | None = None
+        self._face_cache_age = 0
         self._cached_hands: list[list[tuple[float, float]]] = []
+        self._hand_cache_age = 0
+        self._was_tracked = False
 
     def set_wardrobe(self, suit_bgra, jacket_bgr, cuff_bgr) -> None:
         self.suit_bgra = suit_bgra
         self.config.jacket_bgr = jacket_bgr
         self.config.cuff_bgr = cuff_bgr
+        self._last_layer = None
+
+    def _clear_secondary_caches(self) -> None:
+        self._cached_jaw = None
+        self._cached_chin = None
+        self._cached_face_center = None
+        self._face_cache_age = 0
+        self._cached_hands = []
+        self._hand_cache_age = 0
+
+    def reset_temporal_state(self) -> None:
+        """Reset fade, temporal matte, and secondary caches after long pauses."""
+        self._fade = FadeController()
+        self._temporal_matte = TemporalMatte()
+        self._last_layer = None
+        self._was_tracked = False
+        self._clear_secondary_caches()
 
     def close(self) -> None:
-        self._pose.close()
-        if self._face is not None:
-            self._face.close()
-        if self._hands is not None:
-            self._hands.close()
+        errors: list[Exception] = []
+        for attr in ("_pose", "_face", "_hands"):
+            obj = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception as exc:
+                    errors.append(exc)
+        self._last_layer = None
+        if errors:
+            raise errors[0]
+
+    def __enter__(self) -> SuitVisionPipeline:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -250,19 +358,30 @@ class SuitVisionPipeline:
         shadow = cv2.GaussianBlur(shadow, (0, 0), sigmaX=axes[0] * 0.35)
         return np.clip(suit_bgr.astype(np.float32) * shadow[:, :, None], 0, 255).astype(np.uint8)
 
-    def _fade_out_frame(self, frame_bgr, now):
+    def _fade_out_frame(self, frame_bgr: np.ndarray, now: float, metrics: FrameMetrics) -> np.ndarray:
+        self._was_tracked = False
+        self._clear_secondary_caches()
+        t_comp = time.monotonic()
         opacity = self._fade.update(False, now)
-        self.last_metrics.tracked = False
-        self.last_metrics.opacity = opacity
+        metrics.tracked = False
+        metrics.opacity = opacity
         if opacity <= 0.01 or self._last_layer is None:
+            if opacity <= 0.01:
+                self._last_layer = None
+            metrics.composite_ms = (time.monotonic() - t_comp) * 1000.0
             return frame_bgr
         layer_bgr, layer_alpha = self._last_layer
         if layer_bgr.shape[:2] != frame_bgr.shape[:2]:
+            metrics.composite_ms = (time.monotonic() - t_comp) * 1000.0
             return frame_bgr
-        return blend_over(frame_bgr, layer_bgr, layer_alpha * opacity)
+        out = blend_over(frame_bgr, layer_bgr, layer_alpha * opacity)
+        metrics.composite_ms = (time.monotonic() - t_comp) * 1000.0
+        return out
 
     # -- main --------------------------------------------------------------
     def process_frame(self, frame_bgr: np.ndarray) -> np.ndarray:
+        if self._pose is None:
+            raise RuntimeError("SuitVisionPipeline is closed")
         t_start = time.monotonic()
         fh, fw = frame_bgr.shape[:2]
         now = t_start
@@ -272,19 +391,19 @@ class SuitVisionPipeline:
         metrics = FrameMetrics()
 
         # Adaptive quality: under load, run face/hand on alternate frames
-        # and reuse the cached result for one frame.
+        # and reuse the cached result for at most one frame (never across recovery).
         adaptive = self._frame_ms_ema > 38.0
-        run_secondary = (not adaptive) or (self._frame_idx % 2 == 0)
+        run_secondary = (not self._was_tracked) or (not adaptive) or (self._frame_idx % 2 == 0)
         metrics.adaptive_skip = adaptive and not run_secondary
 
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
 
         t0 = time.monotonic()
         pose_res = self._pose.detect_for_video(mp_img, ts_ms)
         metrics.pose_ms = (time.monotonic() - t0) * 1000.0
         if not pose_res.pose_landmarks:
-            out = self._fade_out_frame(frame_bgr, now)
+            out = self._fade_out_frame(frame_bgr, now, metrics)
             self._finish_metrics(metrics, t_start)
             return out
 
@@ -293,7 +412,7 @@ class SuitVisionPipeline:
         sh_l = self._filtered_lm(lm, PL.LEFT_SHOULDER, fw, fh, now, self._l_sh)
         sh_r = self._filtered_lm(lm, PL.RIGHT_SHOULDER, fw, fh, now, self._r_sh)
         if sh_l is None or sh_r is None:
-            out = self._fade_out_frame(frame_bgr, now)
+            out = self._fade_out_frame(frame_bgr, now, metrics)
             self._finish_metrics(metrics, t_start)
             return out
         el_l = self._filtered_lm(lm, PL.LEFT_ELBOW, fw, fh, now, self._l_el)
@@ -307,31 +426,55 @@ class SuitVisionPipeline:
             hip_center = self._hip.filter(
                 (l_hip.x + r_hip.x) * 0.5 * fw, (l_hip.y + r_hip.y) * 0.5 * fh, now)
 
-        jaw_pts, chin_pt = self._cached_jaw, self._cached_chin
+        jaw_pts, chin_pt = None, None
         face_center = ((sh_l[0] + sh_r[0]) * 0.5,
                        min(sh_l[1], sh_r[1]) - abs(sh_r[0] - sh_l[0]) * 0.45)
-        if self._face is not None and run_secondary:
-            t0 = time.monotonic()
-            face_res = self._face.detect_for_video(mp_img, ts_ms)
-            metrics.face_ms = (time.monotonic() - t0) * 1000.0
-            if face_res.face_landmarks:
-                flm = face_res.face_landmarks[0]
-                jaw_pts = np.array([[flm[i].x * fw, flm[i].y * fh] for i in JAW_CONTOUR_IDX],
-                                   dtype=np.float32)
-                chin_pt = self._chin.filter(flm[152].x * fw, flm[152].y * fh, now)
-                face_center = (flm[1].x * fw, flm[1].y * fh)
-                self._cached_jaw, self._cached_chin = jaw_pts, chin_pt
+        if self._face is not None:
+            if run_secondary:
+                t0 = time.monotonic()
+                face_res = self._face.detect_for_video(mp_img, ts_ms)
+                metrics.face_ms = (time.monotonic() - t0) * 1000.0
+                if face_res.face_landmarks:
+                    flm = face_res.face_landmarks[0]
+                    jaw_pts = np.array([[flm[i].x * fw, flm[i].y * fh] for i in JAW_CONTOUR_IDX],
+                                       dtype=np.float32)
+                    chin_pt = self._chin.filter(flm[152].x * fw, flm[152].y * fh, now)
+                    face_center = (flm[1].x * fw, flm[1].y * fh)
+                    self._cached_jaw, self._cached_chin = jaw_pts, chin_pt
+                    self._cached_face_center = face_center
+                    self._face_cache_age = 0
+                else:
+                    self._cached_jaw = None
+                    self._cached_chin = None
+                    self._cached_face_center = None
+                    self._face_cache_age = 0
+            elif self._face_cache_age < 1 and self._cached_jaw is not None:
+                jaw_pts, chin_pt = self._cached_jaw, self._cached_chin
+                if self._cached_face_center is not None:
+                    face_center = self._cached_face_center
+                self._face_cache_age += 1
+            else:
+                self._cached_jaw = None
+                self._cached_chin = None
+                self._cached_face_center = None
 
-        hands_px = self._cached_hands
-        if self._hands is not None and run_secondary:
-            t0 = time.monotonic()
-            hand_res = self._hands.detect_for_video(mp_img, ts_ms)
-            metrics.hand_ms = (time.monotonic() - t0) * 1000.0
-            hands_px = [
-                [(pt.x * fw, pt.y * fh) for pt in hand]
-                for hand in (hand_res.hand_landmarks or [])
-            ]
-            self._cached_hands = hands_px
+        hands_px: list[list[tuple[float, float]]] = []
+        if self._hands is not None:
+            if run_secondary:
+                t0 = time.monotonic()
+                hand_res = self._hands.detect_for_video(mp_img, ts_ms)
+                metrics.hand_ms = (time.monotonic() - t0) * 1000.0
+                hands_px = [
+                    [(pt.x * fw, pt.y * fh) for pt in hand]
+                    for hand in (hand_res.hand_landmarks or [])
+                ]
+                self._cached_hands = hands_px
+                self._hand_cache_age = 0
+            elif self._hand_cache_age < 1:
+                hands_px = self._cached_hands
+                self._hand_cache_age += 1
+            else:
+                self._cached_hands = []
         metrics.hands_found = len(hands_px)
 
         t0 = time.monotonic()
@@ -387,6 +530,7 @@ class SuitVisionPipeline:
         foreground = self._foreground_mask((fh, fw), seg_mask, jaw_pts, placement, hands_px)
 
         opacity = self._fade.update(True, now)
+        self._was_tracked = True
         effective_alpha = suit_alpha * (1.0 - foreground)
         self._last_layer = (suit_bgr.copy(), effective_alpha.copy())
         out = blend_over(frame_bgr, suit_bgr, effective_alpha * opacity)
