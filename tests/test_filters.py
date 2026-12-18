@@ -8,8 +8,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "assets"))
 
-from filters import OneEuroFilter, compute_suit_placement
 from generate_suit import THEMES
+
+from filters import OneEuroFilter, compute_suit_placement
 
 
 class TestFilters(unittest.TestCase):
