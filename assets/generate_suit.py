@@ -8,8 +8,8 @@ PBR 3D assets (same BGRA output / ``--suit`` PNG interface) for final quality.
 """
 
 from pathlib import Path
-import numpy as np
 
+import numpy as np
 
 JACKET_COLORS = {
     "navy": (22, 34, 62),
