@@ -11,11 +11,14 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "assets"))
 from generate_suit import JACKET_COLORS, PRESETS, SHIRT_COLORS, THEMES, TIE_COLORS, build_suit_rgba  # noqa: E402
 
 from vision_pipeline import PipelineConfig, SuitVisionPipeline  # noqa: E402
+
+PREVIEW_TITLE = "Suit Virtual Cam (1-9,0 themes | P panic | G garment | Q quit)"
 
 
 class ThreadedCapture:
@@ -24,35 +27,52 @@ class ThreadedCapture:
     def __init__(self, cap: cv2.VideoCapture) -> None:
         self._cap = cap
         self._lock = threading.Lock()
-        self._frame = None
+        self._frame: np.ndarray | None = None
         self._last_frame_t = time.monotonic()
-        self._running = True
-        self._thread = threading.Thread(target=self._reader, daemon=True)
-        self._thread.start()
+        self._opened = bool(cap.isOpened())
+        self._running = self._opened
+        self._thread: threading.Thread | None = None
+        if self._opened:
+            self._thread = threading.Thread(target=self._reader, daemon=True)
+            self._thread.start()
+
+    @property
+    def is_opened(self) -> bool:
+        return self._opened
 
     def _reader(self) -> None:
         while self._running:
             ok, frame = self._cap.read()
-            if ok:
+            if ok and frame is not None:
                 with self._lock:
                     self._frame = frame
                     self._last_frame_t = time.monotonic()
             else:
-                time.sleep(0.01)
+                time.sleep(0.02)
 
     @property
     def stale_seconds(self) -> float:
         with self._lock:
             return time.monotonic() - self._last_frame_t
 
-    def read(self):
+    def read(self) -> np.ndarray | None:
         with self._lock:
             return None if self._frame is None else self._frame.copy()
 
     def stop(self) -> None:
         self._running = False
-        self._thread.join(timeout=1.0)
-        self._cap.release()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            thread_alive = self._thread.is_alive()
+            self._thread = None
+        else:
+            thread_alive = False
+        # Only release if the reader thread exited; releasing concurrently with a
+        # blocked driver read() is unsafe in OpenCV C++.
+        if not thread_alive and self._cap is not None:
+            self._cap.release()
+            self._cap = None
+        self._opened = False
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,8 +95,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shirt", choices=list(SHIRT_COLORS.keys()), default=None, help="Override shirt color")
     parser.add_argument("--tie", choices=list(TIE_COLORS.keys()), default=None, help="Override tie color or 'none'")
     parser.add_argument("--suit", type=Path, default=None, help="Custom RGBA suit PNG")
-    parser.add_argument("--collar-offset", type=float, default=0.0, help="Vertical collar shift")
-    parser.add_argument("--width-scale", type=float, default=1.0, help="Suit shoulder width multiplier")
+    parser.add_argument("--collar-offset", type=float, default=None, help="Vertical collar shift")
+    parser.add_argument("--width-scale", type=float, default=None, help="Suit shoulder width multiplier")
     parser.add_argument("--no-sleeves", action="store_true", help="Disable articulated arm sleeves")
     parser.add_argument("--no-face-mesh", action="store_true", help="Disable FaceMesh jawline tracking")
     parser.add_argument("--no-hand-occlusion", action="store_true", help="Disable raised-hand occlusion")
@@ -97,12 +117,14 @@ def open_webcam(index: int, width: int, height: int, fps: int) -> cv2.VideoCaptu
         cap = cv2.VideoCapture(index)
 
     if not cap.isOpened():
+        cap.release()
         cap = cv2.VideoCapture(index)
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    cap.set(cv2.CAP_PROP_FPS, fps)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if cap.isOpened():
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        cap.set(cv2.CAP_PROP_FPS, fps)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
 
@@ -112,44 +134,81 @@ def _rgb_to_bgr(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
 
 def _load_settings(path: Path) -> dict:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def _save_settings(path: Path, settings: dict) -> None:
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     except Exception as exc:  # settings are best-effort, never crash the cam
         print(f"Warning: could not save settings: {exc}", file=sys.stderr)
 
 
+def _safe_float(val, default: float, min_val: float, max_val: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not (-1e9 < num < 1e9):
+        return default
+    return max(min_val, min(max_val, num))
+
+
+def resolve_wardrobe_and_fit(args: argparse.Namespace, settings: dict) -> tuple[
+    str, str | None, str | None, str, str, float, float
+]:
+    """Resolve theme/preset, jacket/shirt/tie, and fit params (CLI > saved > default)."""
+    saved_theme = settings.get("theme")
+    theme_name = saved_theme if saved_theme in THEMES else "executive_navy"
+    preset_name: str | None = settings.get("preset") if settings.get("preset") in PRESETS else None
+
+    if args.preset is not None:
+        preset_name = args.preset
+        theme_jacket, theme_shirt, theme_tie = PRESETS[preset_name]
+    elif args.theme is not None:
+        theme_name = args.theme
+        preset_name = None
+        theme_jacket, theme_shirt, theme_tie = THEMES[theme_name]
+    elif preset_name is not None:
+        theme_jacket, theme_shirt, theme_tie = PRESETS[preset_name]
+    else:
+        theme_jacket, theme_shirt, theme_tie = THEMES[theme_name]
+
+    jacket = args.jacket if args.jacket is not None else theme_jacket
+    shirt = args.shirt if args.shirt is not None else theme_shirt
+    tie = args.tie if args.tie is not None else theme_tie
+
+    raw_collar = args.collar_offset if args.collar_offset is not None else settings.get("collar_offset", 0.0)
+    raw_scale = args.width_scale if args.width_scale is not None else settings.get("width_scale", 1.0)
+    collar_offset = _safe_float(raw_collar, 0.0, -0.5, 0.5)
+    width_scale = _safe_float(raw_scale, 1.0, 0.5, 2.0)
+    return theme_name, preset_name, jacket, shirt, tie, collar_offset, width_scale
+
+
+def prepare_vcam_frame(frame_bgr: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    """Resize if needed and guarantee contiguous uint8 BGR for pyvirtualcam."""
+    if frame_bgr.shape[1] != target_w or frame_bgr.shape[0] != target_h:
+        frame_bgr = cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+    return np.ascontiguousarray(frame_bgr, dtype=np.uint8)
+
+
 def main() -> int:
     args = parse_args()
     settings = _load_settings(args.settings)
-
-    # Resolution order: CLI > saved settings > default.
-    theme_name = args.theme or settings.get("theme") or "executive_navy"
-    if theme_name not in THEMES:
-        theme_name = "executive_navy"
-    preset_name = args.preset or settings.get("preset")
-    if preset_name in PRESETS:
-        theme_jacket, theme_shirt, theme_tie = PRESETS[preset_name]
-    else:
-        preset_name = None
-        theme_jacket, theme_shirt, theme_tie = THEMES[theme_name]
-    jacket = args.jacket or theme_jacket
-    shirt = args.shirt or theme_shirt
-    tie = args.tie or theme_tie
-    collar_offset = args.collar_offset or float(settings.get("collar_offset", 0.0))
-    width_scale = args.width_scale if args.width_scale != 1.0 else float(settings.get("width_scale", 1.0))
+    theme_name, preset_name, jacket, shirt, tie, collar_offset, width_scale = (
+        resolve_wardrobe_and_fit(args, settings)
+    )
 
     if args.suit is not None:
         if not args.suit.exists():
             print(f"Error: Suit asset not found at {args.suit}", file=sys.stderr)
             return 1
         suit_bgra = cv2.imread(str(args.suit), cv2.IMREAD_UNCHANGED)
-        if suit_bgra is None or suit_bgra.shape[2] != 4:
+        if suit_bgra is None or suit_bgra.ndim < 3 or suit_bgra.shape[2] != 4:
             print("Error: Suit image must be a valid 4-channel RGBA PNG.", file=sys.stderr)
             return 1
     else:
@@ -157,15 +216,28 @@ def main() -> int:
 
     cap = open_webcam(args.camera, args.width, args.height, args.fps)
     if not cap.isOpened():
+        cap.release()
         print(f"Error: Could not open webcam {args.camera}. "
               "Check it is plugged in and not exclusively held by another app.",
               file=sys.stderr)
         return 1
 
-    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or args.width
-    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or args.height
+    reader: ThreadedCapture | None = ThreadedCapture(cap)
+    # Wait briefly for the first frame so virtual camera size matches real output.
+    first_frame = None
+    deadline = time.monotonic() + 0.8
+    while time.monotonic() < deadline:
+        first_frame = reader.read()
+        if first_frame is not None:
+            break
+        time.sleep(0.01)
 
-    reader = ThreadedCapture(cap)
+    if first_frame is not None:
+        actual_h, actual_w = first_frame.shape[:2]
+    else:
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or args.width
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or args.height
+
     jacket_bgr = _rgb_to_bgr(JACKET_COLORS[jacket]) if jacket else _rgb_to_bgr(SHIRT_COLORS[shirt])
     pipeline = SuitVisionPipeline(
         suit_bgra,
@@ -196,9 +268,10 @@ def main() -> int:
             print(f"Error: virtual camera unavailable ({exc}). "
                   "Install OBS Studio and start its Virtual Camera once, "
                   "or run with --no-virtual-cam --preview.", file=sys.stderr)
-            pipeline.close(); reader.stop()
+            pipeline.close()
+            reader.stop()
             return 1
-        print(f"Virtual camera started: {vcam.device} ({actual_w}x{actual_h}@{args.fps}fps)")
+        print(f"Virtual camera started: {vcam.device} ({vcam.width}x{vcam.height}@{args.fps}fps)")
 
     theme_keys = list(THEMES.keys())
     last_t = time.monotonic()
@@ -206,20 +279,33 @@ def main() -> int:
     panic = False          # instantly show the raw camera
     garment_on = True
     last_reconnect_t = 0.0
+    vcam_warned = False
 
     try:
         while True:
             # Camera hot-unplug / stall recovery: reopen instead of freezing.
-            if reader.stale_seconds > 2.5 and time.monotonic() - last_reconnect_t > 2.5:
+            needs_reconnect = reader is None or not reader.is_opened or reader.stale_seconds > 2.5
+            if needs_reconnect and time.monotonic() - last_reconnect_t > 2.5:
                 last_reconnect_t = time.monotonic()
                 print("Camera stalled; attempting to reopen...", file=sys.stderr)
-                reader.stop()
-                cap = open_webcam(args.camera, args.width, args.height, args.fps)
-                reader = ThreadedCapture(cap)
+                if reader is not None:
+                    reader.stop()
+                    reader = None
+                new_cap = open_webcam(args.camera, args.width, args.height, args.fps)
+                if new_cap.isOpened():
+                    reader = ThreadedCapture(new_cap)
+                    pipeline.reset_temporal_state()
+                else:
+                    new_cap.release()
 
-            frame = reader.read()
+            frame = reader.read() if reader is not None else None
             if frame is None:
-                time.sleep(0.005)
+                if args.preview:
+                    key = cv2.waitKey(20) & 0xFF
+                    if key in (ord("q"), ord("Q")):
+                        break
+                else:
+                    time.sleep(0.02)
                 continue
 
             frame = cv2.flip(frame, 1)
@@ -234,8 +320,20 @@ def main() -> int:
             fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt)
 
             if vcam is not None:
-                vcam.send(output)
-                vcam.sleep_until_next_frame()
+                try:
+                    vcam.send(prepare_vcam_frame(output, vcam.width, vcam.height))
+                    vcam.sleep_until_next_frame()
+                except Exception as exc:
+                    if not vcam_warned:
+                        print(f"Warning: virtual camera send failed ({exc}); disabling output.", file=sys.stderr)
+                        vcam_warned = True
+                    try:
+                        vcam.close()
+                    except Exception:
+                        pass
+                    vcam = None
+                    if not args.preview:
+                        return 1
 
             if args.preview:
                 preview_frame = output.copy() if (args.show_fps or args.profile) else output
@@ -252,27 +350,36 @@ def main() -> int:
                     for i, line in enumerate(lines):
                         cv2.putText(preview_frame, line, (18, 36 + i * 30),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (80, 255, 140), 2)
-                cv2.imshow(
-                    "Suit Virtual Cam (1-9,0 themes | P panic | G garment | Q quit)",
-                    preview_frame)
+                cv2.imshow(PREVIEW_TITLE, preview_frame)
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                ch = chr(key).lower() if 0 <= key < 128 else ""
+                if ch == "q":
                     break
-                if key in (ord("p"), ord(" ")):
+                if ch in ("p", " "):
                     panic = not panic
-                elif key == ord("g"):
+                    if not panic and garment_on:
+                        pipeline.reset_temporal_state()
+                elif ch == "g":
                     garment_on = not garment_on
-                elif ord("1") <= key <= ord("9") or key == ord("0"):
-                    idx = 9 if key == ord("0") else key - ord("1")
-                    theme_name = theme_keys[idx]
-                    preset_name = None
-                    j, s_, t = THEMES[theme_name]
-                    jacket, shirt, tie = j, s_, t
-                    pipeline.set_wardrobe(
-                        build_suit_rgba(jacket=j, shirt=s_, tie=t),
-                        _rgb_to_bgr(JACKET_COLORS[j]),
-                        _rgb_to_bgr(SHIRT_COLORS[s_]),
-                    )
+                    if garment_on and not panic:
+                        pipeline.reset_temporal_state()
+                elif ch.isdigit():
+                    idx = 9 if ch == "0" else int(ch) - 1
+                    if idx < len(theme_keys):
+                        theme_name = theme_keys[idx]
+                        preset_name = None
+                        j, s_, t = THEMES[theme_name]
+                        jacket, shirt, tie = j, s_, t
+                        pipeline.set_wardrobe(
+                            build_suit_rgba(jacket=j, shirt=s_, tie=t),
+                            _rgb_to_bgr(JACKET_COLORS[j]),
+                            _rgb_to_bgr(SHIRT_COLORS[s_]),
+                        )
+                try:
+                    if cv2.getWindowProperty(PREVIEW_TITLE, cv2.WND_PROP_VISIBLE) == 0:
+                        break
+                except cv2.error:
+                    pass
     except KeyboardInterrupt:
         pass
     finally:
@@ -281,9 +388,13 @@ def main() -> int:
             "collar_offset": collar_offset, "width_scale": width_scale,
         })
         pipeline.close()
-        reader.stop()
+        if reader is not None:
+            reader.stop()
         if vcam is not None:
-            vcam.close()
+            try:
+                vcam.close()
+            except Exception:
+                pass
         if args.preview:
             cv2.destroyAllWindows()
 
