@@ -43,8 +43,8 @@ class FadeController:
 def refine_person_matte(
     seg_mask: np.ndarray,
     frame_shape: tuple[int, int],
-    low: float = 0.35,
-    high: float = 0.75,
+    low: float = 0.38,
+    high: float = 0.76,
     feather_px: int = 5,
 ) -> np.ndarray:
     """Turn a raw segmentation probability mask into a soft alpha matte.
@@ -402,6 +402,57 @@ def render_shaded_sleeves(
         dst[:, :, :3] = (a * arm_crop[:, :, :3] + (1.0 - a) * dst[:, :, :3]).astype(np.uint8)
         dst[:, :, 3] = np.maximum(dst[:, :, 3], arm_crop[:, :, 3])
 
+    return out
+
+
+def apply_collar_shadow(
+    suit_bgr: np.ndarray,
+    neck_center: tuple[float, float],
+    shoulder_width: float,
+    chin_point: tuple[float, float] | None = None,
+    roll: float = 0.0,
+) -> np.ndarray:
+    """Two-tier soft ambient occlusion under the chin and collar fold (ROI-only)."""
+    fh, fw = suit_bgr.shape[:2]
+    if fh <= 0 or fw <= 0:
+        return suit_bgr
+    ax = max(12, int(shoulder_width * 0.30))
+    ay = max(8, int(shoulder_width * 0.16))
+    cx, cy = neck_center
+    if chin_point is not None:
+        cx = 0.65 * cx + 0.35 * chin_point[0]
+        cy = max(cy, chin_point[1] + ay * 0.25)
+    center_x = cx
+    center_y = cy + ay * 0.55
+
+    pad_x = int(ax * 2.0) + 8
+    pad_y = int(ay * 2.2) + 8
+    x0 = max(0, int(math.floor(center_x)) - pad_x)
+    x1 = min(fw, int(math.ceil(center_x)) + pad_x)
+    y0 = max(0, int(math.floor(center_y)) - pad_y)
+    y1 = min(fh, int(math.ceil(center_y)) + pad_y)
+    if x1 <= x0 or y1 <= y0:
+        return suit_bgr
+
+    rw, rh = x1 - x0, y1 - y0
+    scale = 0.25 if max(rw, rh) >= 64 else 1.0
+    sw, sh = max(4, int(round(rw * scale))), max(4, int(round(rh * scale)))
+    shadow_small = np.ones((sh, sw), dtype=np.float32)
+    lcx = int(round((center_x - x0) * scale))
+    lcy = int(round((center_y - y0) * scale))
+    angle = math.degrees(roll)
+    outer_axes = (max(2, int(round(ax * scale))), max(2, int(round(ay * scale))))
+    inner_axes = (max(1, int(round(ax * 0.58 * scale))), max(1, int(round(ay * 0.55 * scale))))
+    cv2.ellipse(shadow_small, (lcx, lcy), outer_axes, angle, 0, 360, 0.80, -1)
+    cv2.ellipse(shadow_small, (lcx, max(0, lcy - max(1, int(round(ay * 0.22 * scale))))),
+                inner_axes, angle, 0, 360, 0.64, -1)
+    sigma = max(1.0, ax * 0.32 * scale)
+    shadow_small = cv2.GaussianBlur(shadow_small, (0, 0), sigmaX=sigma)
+    shadow_roi = cv2.resize(shadow_small, (rw, rh), interpolation=cv2.INTER_LINEAR)
+
+    out = suit_bgr.copy()
+    roi = out[y0:y1, x0:x1].astype(np.float32) * shadow_roi[:, :, None]
+    out[y0:y1, x0:x1] = np.clip(roi, 0, 255).astype(np.uint8)
     return out
 
 

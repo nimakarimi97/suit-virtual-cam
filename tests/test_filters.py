@@ -50,6 +50,31 @@ class TestFilters(unittest.TestCase):
     def test_ten_themes_defined(self) -> None:
         self.assertEqual(len(THEMES), 10)
 
+    def test_torso_yaw_pitch_roll_perspective_fit(self) -> None:
+        neutral = compute_suit_placement(
+            suit_size=(1000, 860),
+            left_shoulder=(400.0, 420.0),
+            right_shoulder=(880.0, 420.0),
+        )
+        turned = compute_suit_placement(
+            suit_size=(1000, 860),
+            left_shoulder=(400.0, 420.0),
+            right_shoulder=(880.0, 420.0),
+            left_shoulder_z=-0.15,
+            right_shoulder_z=0.15,
+            nose_z=-0.25,
+        )
+        self.assertAlmostEqual(neutral.yaw, 0.0, places=4)
+        self.assertGreater(turned.yaw, 0.2)
+        self.assertGreater(turned.pitch, 0.05)
+        self.assertIsNotNone(turned.perspective_dst)
+        # Neck center shifts toward the further shoulder (right) under positive yaw.
+        self.assertGreater(turned.neck_center[0], neutral.neck_center[0])
+        # Near (left) side spans taller than far (right) side in perspective quad.
+        l_height = turned.perspective_dst[3][1] - turned.perspective_dst[0][1]
+        r_height = turned.perspective_dst[2][1] - turned.perspective_dst[1][1]
+        self.assertGreater(l_height, r_height)
+
 
 if __name__ == "__main__":
     unittest.main()

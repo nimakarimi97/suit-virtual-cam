@@ -36,6 +36,22 @@ class TestGarment(unittest.TestCase):
         self.assertEqual(img.shape, (430, 500, 4))
         self.assertGreater((img[:, :, 3] > 0).sum(), 10_000)
 
+    def test_shirt_presets_have_no_jacket_lapels_or_stripe_bleed(self):
+        shirt_only = build_suit_rgba(jacket=None, shirt="crisp_white", tie="none")
+        # Chest area outside the center placket must remain bright shirt fabric (no suit lapels).
+        chest = shirt_only[250:380, 340:420]
+        self.assertGreater(chest[:, :, 0].mean(), 220.0)
+
+        shirt_tie = build_suit_rgba(jacket=None, shirt="sky_blue", tie="navy")
+        # Full tie reaches near bottom; left/right of tie remains sky-blue shirt (no jacket).
+        self.assertLess(shirt_tie[780, 500, 2], 80)  # navy tie (low red channel)
+        self.assertGreater(shirt_tie[500, 350, 0], 200)  # sky-blue shirt (high blue channel)
+
+        navy_suit = build_suit_rgba(jacket="navy", shirt="crisp_white", tie="burgundy")
+        # Just below jacket V-opening (y=445..475), no burgundy tie stripes should bleed onto navy jacket.
+        below_v = navy_suit[445:475, 485:515]
+        self.assertLess(below_v[:, :, 2].max(), 65)
+
 
 if __name__ == "__main__":
     unittest.main()

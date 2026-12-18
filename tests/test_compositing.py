@@ -13,6 +13,7 @@ from compositing import (  # noqa: E402
     FadeController,
     LightingMatcher,
     TemporalMatte,
+    apply_collar_shadow,
     hand_foreground_mask,
     refine_person_matte,
     render_shaded_sleeves,
@@ -154,6 +155,12 @@ class TestSleeves(unittest.TestCase):
         ]
         out = render_shaded_sleeves((480, 640), arms, 280.0, (60, 40, 30), (245, 245, 245))
         self.assertGreater((out[:, :, 3] > 200).sum(), 10_000)
+
+    def test_collar_shadow_darkens_under_chin_only(self):
+        suit = np.full((480, 640, 3), 200, dtype=np.uint8)
+        shaded = apply_collar_shadow(suit, (320.0, 200.0), 260.0, chin_point=(320.0, 175.0), roll=0.1)
+        self.assertLess(shaded[215, 320, 0], 175)
+        self.assertEqual(shaded[450, 600, 0], 200)
 
 
 if __name__ == "__main__":

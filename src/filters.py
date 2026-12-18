@@ -71,7 +71,7 @@ class ArmChain:
 
 @dataclass(frozen=True)
 class SuitPlacement:
-    """Computed 3-point affine correspondence, arm chains, and tight hand-occlusion centers."""
+    """Computed 3-point affine & 4-point perspective torso mapping, arm chains, and hand centers."""
 
     src_points: np.ndarray
     dst_points: np.ndarray
@@ -80,6 +80,18 @@ class SuitPlacement:
     collar_top_y: float
     arms: list[ArmChain] = field(default_factory=list)
     raised_hand_centers: list[tuple[float, float]] = field(default_factory=list)
+    perspective_src: np.ndarray | None = None
+    perspective_dst: np.ndarray | None = None
+    yaw: float = 0.0
+    pitch: float = 0.0
+    roll: float = 0.0
+
+
+def _deadzone_clamp(value: float, deadzone: float, limit: float) -> float:
+    if abs(value) <= deadzone:
+        return 0.0
+    signed = value - math.copysign(deadzone, value)
+    return max(-limit, min(limit, signed))
 
 
 def compute_suit_placement(
@@ -94,8 +106,11 @@ def compute_suit_placement(
     chin_point: tuple[float, float] | None = None,
     collar_offset: float = 0.0,
     width_scale: float = 1.0,
+    left_shoulder_z: float = 0.0,
+    right_shoulder_z: float = 0.0,
+    nose_z: float | None = None,
 ) -> SuitPlacement:
-    """Compute a 3-point affine torso mapping, articulated sleeves, and raised-hand centers."""
+    """Compute torso warp (3-pt affine + 4-pt perspective), sleeves, and raised-hand centers."""
     sw, sh = suit_size
     lx, ly = left_shoulder
     rx, ry = right_shoulder
@@ -104,10 +119,19 @@ def compute_suit_placement(
         lx, ly, rx, ry = rx, ry, lx, ly
         left_elbow, right_elbow = right_elbow, left_elbow
         left_wrist, right_wrist = right_wrist, left_wrist
+        left_shoulder_z, right_shoulder_z = right_shoulder_z, left_shoulder_z
 
     shoulder_vec_x = rx - lx
     shoulder_vec_y = ry - ly
     shoulder_dist = max(20.0, math.hypot(shoulder_vec_x, shoulder_vec_y))
+    roll = math.atan2(shoulder_vec_y, max(1e-3, shoulder_vec_x))
+
+    # Torso yaw (>0 when screen-right shoulder is further from camera) and pitch (>0 leaning forward).
+    yaw = _deadzone_clamp((right_shoulder_z - left_shoulder_z) * 1.4, deadzone=0.05, limit=0.55)
+    pitch = 0.0
+    if nose_z is not None:
+        mid_sh_z = 0.5 * (left_shoulder_z + right_shoulder_z)
+        pitch = _deadzone_clamp((mid_sh_z - nose_z) * 0.7, deadzone=0.05, limit=0.30)
 
     mid_x = (lx + rx) * 0.5
     mid_y = (ly + ry) * 0.5
@@ -118,13 +142,14 @@ def compute_suit_placement(
         perp_x, perp_y = -perp_x, -perp_y
 
     collar_lift = shoulder_dist * (0.24 - collar_offset)
-    collar_x = mid_x - perp_x * collar_lift
-    collar_y = mid_y - perp_y * collar_lift
+    collar_x = mid_x - perp_x * collar_lift + (shoulder_vec_x / shoulder_dist) * (shoulder_dist * 0.10 * yaw)
+    collar_y = mid_y - perp_y * collar_lift + (shoulder_vec_y / shoulder_dist) * (shoulder_dist * 0.10 * yaw)
 
     if chin_point is not None:
         min_collar_y = chin_point[1] + shoulder_dist * 0.06
+        max_collar_y = mid_y + shoulder_dist * 0.08
         if collar_y < min_collar_y:
-            collar_y = min_collar_y
+            collar_y = min(min_collar_y, max_collar_y)
 
     if hip_center is not None:
         torso_len = max(
@@ -156,6 +181,40 @@ def compute_suit_placement(
         ],
         dtype=np.float32,
     )
+
+    perspective_src = np.array(
+        [
+            [sw * 0.075, sh * 0.225],
+            [sw * 0.925, sh * 0.225],
+            [sw * 0.860, sh * 0.960],
+            [sw * 0.140, sh * 0.960],
+        ],
+        dtype=np.float32,
+    )
+    l_half = (0.5 + half_pad) * (1.0 + 0.12 * yaw)
+    r_half = (0.5 + half_pad) * (1.0 - 0.12 * yaw)
+    top_pitch = 1.0 + 0.08 * pitch
+    bot_pitch = 1.0 - 0.08 * pitch
+    bot_half_ratio = (0.860 - 0.140) / (0.925 - 0.075)
+    shoulder_drop = perp_y * shoulder_dist * 0.14
+    dst_tl = (
+        collar_x - shoulder_vec_x * l_half * top_pitch,
+        collar_y - shoulder_vec_y * l_half * top_pitch + shoulder_drop,
+    )
+    dst_tr = (
+        collar_x + shoulder_vec_x * r_half * top_pitch,
+        collar_y + shoulder_vec_y * r_half * top_pitch + shoulder_drop,
+    )
+    yaw_tilt = torso_len * (0.06 * yaw)
+    dst_br = (
+        chest_x + shoulder_vec_x * r_half * bot_half_ratio * bot_pitch - perp_x * yaw_tilt,
+        chest_y + shoulder_vec_y * r_half * bot_half_ratio * bot_pitch - perp_y * yaw_tilt,
+    )
+    dst_bl = (
+        chest_x - shoulder_vec_x * l_half * bot_half_ratio * bot_pitch + perp_x * yaw_tilt,
+        chest_y - shoulder_vec_y * l_half * bot_half_ratio * bot_pitch + perp_y * yaw_tilt,
+    )
+    perspective_dst = np.array([dst_tl, dst_tr, dst_br, dst_bl], dtype=np.float32)
 
     arms: list[ArmChain] = []
     l_anchor = (lx - shoulder_vec_x * 0.08 * width_scale, ly - shoulder_vec_y * 0.08 * width_scale)
@@ -195,4 +254,9 @@ def compute_suit_placement(
         collar_top_y=collar_y,
         arms=arms,
         raised_hand_centers=raised_hands,
+        perspective_src=perspective_src,
+        perspective_dst=perspective_dst,
+        yaw=yaw,
+        pitch=pitch,
+        roll=roll,
     )

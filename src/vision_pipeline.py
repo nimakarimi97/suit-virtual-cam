@@ -25,6 +25,7 @@ from compositing import (
     LightingMatcher,
     TemporalMatte,
     add_matched_grain,
+    apply_collar_shadow,
     blend_over,
     estimate_frame_noise,
     hand_foreground_mask,
@@ -310,7 +311,7 @@ class SuitVisionPipeline:
                 jaw_pts[::-1].astype(np.int32),
                 [[0, int(jaw_pts[0][1])]],
             ])
-            cv2.fillPoly(head, [poly], 1.0)
+            cv2.fillPoly(head, [poly], 1.0, lineType=cv2.LINE_AA)
         else:
             cut_y = max(0, int(placement.collar_top_y + placement.shoulder_width * 0.08))
             head[:cut_y, :] = 1.0
@@ -319,11 +320,14 @@ class SuitVisionPipeline:
         cv2.ellipse(
             head,
             (int(placement.neck_center[0]), int(placement.collar_top_y + neck_h * 0.25)),
-            (neck_w, neck_h), 0, 0, 360, 1.0, -1,
+            (neck_w, neck_h), 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA,
         )
+        # Soften jawline/neck contour so polygon edges never look cut out.
+        head = cv2.GaussianBlur(head, (3, 3), 0)
         if person is not None:
-            # Only restore real person pixels, not background above shoulders.
-            head = head * np.clip(person * 1.25, 0.0, 1.0)
+            # Slightly tighten outer hair/neck fringe to suppress background wall halos.
+            person_edge = np.power(np.clip(person * 1.25, 0.0, 1.0), 1.12)
+            head = head * person_edge
 
         fg = head
         if self.config.enable_hand_occlusion and hands_px:
@@ -343,16 +347,19 @@ class SuitVisionPipeline:
         return np.clip(fg, 0.0, 1.0).astype(np.float32)
 
     @staticmethod
-    def _collar_shadow(suit_bgr, placement):
+    def _collar_shadow(
+        suit_bgr: np.ndarray,
+        placement: SuitPlacement,
+        chin_point: tuple[float, float] | None = None,
+    ) -> np.ndarray:
         """Soft ambient occlusion under the chin / around the collar."""
-        fh, fw = suit_bgr.shape[:2]
-        shadow = np.ones((fh, fw), dtype=np.float32)
-        cx, cy = placement.neck_center
-        axes = (max(10, int(placement.shoulder_width * 0.30)),
-                max(8, int(placement.shoulder_width * 0.16)))
-        cv2.ellipse(shadow, (int(cx), int(cy + axes[1] * 0.55)), axes, 0, 0, 360, 0.72, -1)
-        shadow = cv2.GaussianBlur(shadow, (0, 0), sigmaX=axes[0] * 0.35)
-        return np.clip(suit_bgr.astype(np.float32) * shadow[:, :, None], 0, 255).astype(np.uint8)
+        return apply_collar_shadow(
+            suit_bgr,
+            placement.neck_center,
+            placement.shoulder_width,
+            chin_point=chin_point,
+            roll=placement.roll,
+        )
 
     def _fade_out_frame(self, frame_bgr: np.ndarray, now: float, metrics: FrameMetrics) -> np.ndarray:
         self._was_tracked = False
@@ -475,6 +482,14 @@ class SuitVisionPipeline:
 
         t0 = time.monotonic()
         sh, sw = self.suit_bgra.shape[:2]
+        l_sh_z = float(getattr(lm[PL.LEFT_SHOULDER], "z", 0.0) or 0.0)
+        r_sh_z = float(getattr(lm[PL.RIGHT_SHOULDER], "z", 0.0) or 0.0)
+        nose_lm = lm[PL.NOSE] if hasattr(PL, "NOSE") else lm[0]
+        nose_z = (
+            float(getattr(nose_lm, "z", 0.0) or 0.0)
+            if (getattr(nose_lm, "visibility", 0) or 0) > 0.3
+            else None
+        )
         placement: SuitPlacement = compute_suit_placement(
             suit_size=(sw, sh),
             left_shoulder=sh_l, right_shoulder=sh_r,
@@ -483,13 +498,23 @@ class SuitVisionPipeline:
             hip_center=hip_center, chin_point=chin_pt,
             collar_offset=self.config.collar_offset,
             width_scale=self.config.width_scale,
+            left_shoulder_z=l_sh_z, right_shoulder_z=r_sh_z,
+            nose_z=nose_z,
         )
-        affine = cv2.getAffineTransform(placement.src_points, placement.dst_points)
-        warped = cv2.warpAffine(
-            self.suit_bgra, affine, (fw, fh),
-            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0, 0),
-        )
+        if placement.perspective_src is not None and placement.perspective_dst is not None:
+            homog = cv2.getPerspectiveTransform(placement.perspective_src, placement.perspective_dst)
+            warped = cv2.warpPerspective(
+                self.suit_bgra, homog, (fw, fh),
+                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+        else:
+            affine = cv2.getAffineTransform(placement.src_points, placement.dst_points)
+            warped = cv2.warpAffine(
+                self.suit_bgra, affine, (fw, fh),
+                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
 
         if self.config.enable_arm_sleeves and placement.arms:
             sleeves = render_shaded_sleeves(
@@ -507,7 +532,7 @@ class SuitVisionPipeline:
             suit_bgr = warped[:, :, :3]
             suit_alpha = warped[:, :, 3].astype(np.float32) / 255.0
 
-        suit_bgr = self._collar_shadow(suit_bgr, placement)
+        suit_bgr = self._collar_shadow(suit_bgr, placement, chin_point=chin_pt)
 
         if self.config.enable_lighting_match:
             self._lighting.update(
