@@ -14,6 +14,7 @@ import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "assets"))
 from generate_suit import JACKET_COLORS, PRESETS, SHIRT_COLORS, THEMES, TIE_COLORS, build_suit_rgba  # noqa: E402
+
 from vision_pipeline import PipelineConfig, SuitVisionPipeline  # noqa: E402
 
 
