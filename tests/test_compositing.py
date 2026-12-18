@@ -50,6 +50,16 @@ class TestMatte(unittest.TestCase):
         self.assertLess(matte[2, 2], 0.05)
         self.assertTrue(((matte >= 0) & (matte <= 1)).all())
 
+    def test_refine_matte_handles_3d_nan_and_empty(self):
+        seg3d = np.full((60, 80, 1), 0.9, dtype=np.float32)
+        seg3d[0, 0, 0] = np.nan
+        matte = refine_person_matte(seg3d, (60, 80))
+        self.assertEqual(matte.shape, (60, 80))
+        self.assertTrue(np.isfinite(matte).all())
+        empty = refine_person_matte(np.zeros((0, 0), dtype=np.float32), (60, 80))
+        self.assertEqual(empty.shape, (60, 80))
+        self.assertEqual(empty.sum(), 0.0)
+
     def test_temporal_matte_reduces_flicker(self):
         tm = TemporalMatte(alpha=0.5)
         a = np.full((10, 10), 0.4, dtype=np.float32)
@@ -72,6 +82,29 @@ class TestHandMask(unittest.TestCase):
             (480, 640), [_synthetic_hand(160, 300), _synthetic_hand(480, 300)])
         self.assertGreater(mask.sum(), 1000)
         self.assertEqual(hand_foreground_mask((100, 100), []).sum(), 0)
+
+    def test_spread_fingers_leave_gap_clear(self):
+        # Wide spread hand (large scale) so gaps between outer fingertips stay unmasked.
+        hand = _synthetic_hand(cx=320, cy=360, scale=140)
+        mask = hand_foreground_mask((480, 640), [hand], dilation_px=4)
+        for idx in (4, 8, 12, 16, 20):
+            x, y = hand[idx]
+            self.assertGreater(mask[int(round(y)), int(round(x))], 0.9)
+        # Midpoint between thumb tip (4) and index tip (8) should not be filled by a convex hull.
+        gx = int(round((hand[4][0] + hand[8][0]) * 0.5))
+        gy = int(round((hand[4][1] + hand[8][1]) * 0.5))
+        self.assertLess(mask[gy, gx], 0.2)
+
+    def test_overlapping_and_partially_out_of_frame_hands(self):
+        h1 = _synthetic_hand(cx=20, cy=475, scale=80)   # partly off left/bottom edge
+        h2 = _synthetic_hand(cx=30, cy=450, scale=80)   # overlapping h1
+        off = _synthetic_hand(cx=-300, cy=-300, scale=60)  # completely out of frame
+        mask = hand_foreground_mask((480, 640), [h1, h2, off], dilation_px=6)
+        self.assertEqual(mask.shape, (480, 640))
+        self.assertTrue(((mask >= 0.0) & (mask <= 1.0)).all())
+        for x, y in (h1[12], h2[12]):
+            if 0 <= int(x) < 640 and 0 <= int(y) < 480:
+                self.assertGreater(mask[int(y), int(x)], 0.9)
 
 
 class TestLighting(unittest.TestCase):
@@ -101,6 +134,26 @@ class TestSleeves(unittest.TestCase):
         # Shading: sleeve is not one flat color.
         sleeve_px = out[alpha > 200][:, 0]
         self.assertGreater(sleeve_px.std(), 3.0)
+
+    def test_sleeves_out_of_frame_and_foreshortened_cuff(self):
+        off_arms = [ArmChain(shoulder=(-400.0, 900.0), elbow=(-420.0, 1000.0), wrist=(-410.0, 1100.0))]
+        empty = render_shaded_sleeves((480, 640), off_arms, 250.0, (62, 34, 22), (245, 245, 245))
+        self.assertEqual(empty.shape, (480, 640, 4))
+        self.assertEqual(empty[:, :, 3].sum(), 0)
+
+        # Foreshortened forearm (35 px) must still render a bright cuff near the wrist.
+        short_arm = [ArmChain(shoulder=(200.0, 150.0), elbow=(220.0, 300.0), wrist=(225.0, 335.0))]
+        out = render_shaded_sleeves((480, 640), short_arm, 280.0, (40, 30, 20), (248, 248, 248))
+        near_wrist = out[315:345, 195:255]
+        self.assertGreater(near_wrist[:, :, 0].max(), 170)
+
+    def test_crossed_arms_render_independent_sleeves(self):
+        arms = [
+            ArmChain(shoulder=(160.0, 150.0), elbow=(180.0, 320.0), wrist=(360.0, 290.0)),
+            ArmChain(shoulder=(460.0, 150.0), elbow=(440.0, 320.0), wrist=(260.0, 290.0)),
+        ]
+        out = render_shaded_sleeves((480, 640), arms, 280.0, (60, 40, 30), (245, 245, 245))
+        self.assertGreater((out[:, :, 3] > 200).sum(), 10_000)
 
 
 if __name__ == "__main__":

@@ -54,10 +54,18 @@ def refine_person_matte(
     instead of the previous hard threshold + 15x15 blur that produced halos.
     """
     fh, fw = frame_shape
-    mask = seg_mask.astype(np.float32)
+    if fh <= 0 or fw <= 0:
+        return np.zeros((max(0, fh), max(0, fw)), dtype=np.float32)
+    if seg_mask.size == 0:
+        return np.zeros((fh, fw), dtype=np.float32)
+    mask = np.asarray(seg_mask, dtype=np.float32)
+    if mask.ndim == 3:
+        mask = mask[:, :, 0]
+    if not np.isfinite(mask).all():
+        mask = np.nan_to_num(mask, nan=0.0, posinf=1.0, neginf=0.0)
     # Refine at half resolution for large frames; the matte is soft anyway
     # and full-res blur at 1080p costs >10 ms on modest CPUs.
-    work_shape = (fh // 2, fw // 2) if fh >= 900 else (fh, fw)
+    work_shape = (max(1, fh // 2), max(1, fw // 2)) if fh >= 900 else (fh, fw)
     if mask.shape[:2] != work_shape:
         mask = cv2.resize(mask, (work_shape[1], work_shape[0]),
                           interpolation=cv2.INTER_LINEAR)
@@ -96,6 +104,21 @@ class TemporalMatte:
 # --------------------------------------------------------------------------
 # MediaPipe hand landmark indices for fingertips / finger joints.
 HAND_TIP_IDX = (4, 8, 12, 16, 20)
+_PALM_IDX = (0, 1, 2, 5, 9, 13, 17)
+_FINGER_CHAINS = (
+    (1, 2, 3, 4),      # thumb
+    (5, 6, 7, 8),      # index
+    (9, 10, 11, 12),   # middle
+    (13, 14, 15, 16),  # ring
+    (17, 18, 19, 20),  # pinky
+)
+
+
+def _hand_scale_px(pts: np.ndarray) -> float:
+    mid_len = float(np.hypot(*(pts[9] - pts[0])))
+    palm_span = float(np.hypot(*(pts[5] - pts[17])))
+    scale = max(mid_len, palm_span * 1.25)
+    return scale if scale >= 4.0 else 40.0
 
 
 def hand_foreground_mask(
@@ -105,56 +128,72 @@ def hand_foreground_mask(
 ) -> np.ndarray:
     """Foreground mask covering both hands including all fingers.
 
-    For each hand: convex hull of the 21 landmarks, thick polylines along
-    every finger chain (so spread fingers are covered, not just the hull
-    interior), fingertip discs, then dilation + feather. Intersect with the
-    person matte in the pipeline so background inside the hull is not
-    restored over the garment.
+    For each hand: palm convex hull (landmarks 0,1,2,5,9,13,17) plus tapered
+    capsules along every finger chain and fingertip discs, then dilation +
+    feather inside that hand's clipped ROI. Using palm + finger capsules
+    instead of a full-hand convex hull prevents spread-finger webbing from
+    exposing the user's real shirt/background over the suit.
     """
     fh, fw = frame_shape
-    # Process only the hands' bounding box: full-frame dilation/blur at
-    # 1080p costs tens of ms and would blow the 30 FPS budget.
-    all_pts = [pt for hand in hands_landmarks if len(hand) >= 21 for pt in hand]
-    if not all_pts:
-        return np.zeros((fh, fw), dtype=np.float32)
-    pad = dilation_px + 60
-    x0 = max(0, int(min(p[0] for p in all_pts)) - pad)
-    x1 = min(fw, int(max(p[0] for p in all_pts)) + pad)
-    y0 = max(0, int(min(p[1] for p in all_pts)) - pad)
-    y1 = min(fh, int(max(p[1] for p in all_pts)) + pad)
-    if x1 <= x0 or y1 <= y0:
-        return np.zeros((fh, fw), dtype=np.float32)
-    crop_h, crop_w = y1 - y0, x1 - x0
-    mask = np.zeros((crop_h, crop_w), dtype=np.float32)
-    finger_chains = (
-        (0, 1, 2, 3, 4),      # thumb
-        (0, 5, 6, 7, 8),      # index
-        (0, 9, 10, 11, 12),   # middle
-        (0, 13, 14, 15, 16),  # ring
-        (0, 17, 18, 19, 20),  # pinky
+    if fh <= 0 or fw <= 0:
+        return np.zeros((max(0, fh), max(0, fw)), dtype=np.float32)
+    full = np.zeros((fh, fw), dtype=np.float32)
+    kernel = (
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation_px * 2 + 1, dilation_px * 2 + 1))
+        if dilation_px > 0
+        else None
     )
+
     for landmarks in hands_landmarks:
         if len(landmarks) < 21:
             continue
-        pts = np.array(landmarks, dtype=np.float32) - np.array([x0, y0], dtype=np.float32)
-        # Finger thickness scales with hand size (wrist -> middle knuckle).
-        hand_scale = float(np.hypot(*(pts[9] - pts[0]))) or 40.0
-        thickness = max(6, int(hand_scale * 0.34))
-        hull = cv2.convexHull(pts.astype(np.int32))
-        cv2.fillPoly(mask, [hull], 1.0)
-        for chain in finger_chains:
-            chain_pts = pts[list(chain)].astype(np.int32).reshape(-1, 1, 2)
-            cv2.polylines(mask, [chain_pts], False, 1.0, thickness, cv2.LINE_AA)
+        pts_full = np.array(landmarks[:21], dtype=np.float32)
+        if not np.isfinite(pts_full).all():
+            continue
+        hand_scale = _hand_scale_px(pts_full)
+        base_thick = max(6, int(round(hand_scale * 0.28)))
+        pad = max(dilation_px + base_thick + 8, 24)
+        x0 = max(0, int(math.floor(float(pts_full[:, 0].min()))) - pad)
+        x1 = min(fw, int(math.ceil(float(pts_full[:, 0].max()))) + pad)
+        y0 = max(0, int(math.floor(float(pts_full[:, 1].min()))) - pad)
+        y1 = min(fh, int(math.ceil(float(pts_full[:, 1].max()))) + pad)
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        pts = pts_full - np.array([x0, y0], dtype=np.float32)
+        mask = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+        palm_hull = cv2.convexHull(pts[list(_PALM_IDX)].astype(np.int32))
+        cv2.fillPoly(mask, [palm_hull], 1.0)
+
+        for chain in _FINGER_CHAINS:
+            for seg_idx in range(len(chain) - 1):
+                a, b = pts[chain[seg_idx]], pts[chain[seg_idx + 1]]
+                frac = seg_idx / max(1, len(chain) - 1)
+                seg_thick = max(5, int(round(base_thick * (1.0 - 0.24 * frac))))
+                cv2.line(
+                    mask,
+                    (int(round(a[0])), int(round(a[1]))),
+                    (int(round(b[0])), int(round(b[1]))),
+                    1.0,
+                    seg_thick,
+                    cv2.LINE_AA,
+                )
+        tip_r = max(4, int(round(base_thick * 0.44)))
         for idx in HAND_TIP_IDX:
-            cv2.circle(mask, (int(pts[idx][0]), int(pts[idx][1])),
-                       max(4, thickness // 2), 1.0, -1, cv2.LINE_AA)
-    if dilation_px > 0 and mask.any():
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (dilation_px * 2 + 1, dilation_px * 2 + 1))
-        mask = cv2.dilate(mask, kernel)
-        mask = cv2.GaussianBlur(mask, (5, 5), 0)
-    full = np.zeros((fh, fw), dtype=np.float32)
-    full[y0:y1, x0:x1] = np.clip(mask, 0.0, 1.0)
+            cv2.circle(
+                mask,
+                (int(round(pts[idx][0])), int(round(pts[idx][1]))),
+                tip_r,
+                1.0,
+                -1,
+                cv2.LINE_AA,
+            )
+
+        if kernel is not None and mask.any():
+            mask = cv2.dilate(mask, kernel)
+            mask = cv2.GaussianBlur(mask, (5, 5), 0)
+        full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], np.clip(mask, 0.0, 1.0))
+
     return full
 
 
@@ -235,12 +274,17 @@ def _tapered_limb_mask(
     p2: tuple[float, float],
     r1: float,
     r2: float,
+    cap_p1: bool = True,
+    cap_p2: bool = True,
 ) -> np.ndarray:
     fh, fw = shape
     mask = np.zeros((fh, fw), dtype=np.uint8)
     dx, dy = p2[0] - p1[0], p2[1] - p1[1]
     length = math.hypot(dx, dy)
     if length < 2.0:
+        r = max(1, int(round(max(r1, r2))))
+        if cap_p1 or cap_p2:
+            cv2.circle(mask, (int(round(p1[0])), int(round(p1[1]))), r, 255, -1)
         return mask
     nx, ny = -dy / length, dx / length
     pts = np.array([
@@ -250,9 +294,35 @@ def _tapered_limb_mask(
         [p1[0] - nx * r1, p1[1] - ny * r1],
     ], dtype=np.int32)
     cv2.fillPoly(mask, [pts], 255)
-    cv2.circle(mask, (int(p1[0]), int(p1[1])), max(1, int(r1)), 255, -1)
-    cv2.circle(mask, (int(p2[0]), int(p2[1])), max(1, int(r2)), 255, -1)
+    if cap_p1:
+        cv2.circle(mask, (int(round(p1[0])), int(round(p1[1]))), max(1, int(round(r1))), 255, -1)
+    if cap_p2:
+        cv2.circle(mask, (int(round(p2[0])), int(round(p2[1]))), max(1, int(round(r2))), 255, -1)
     return mask
+
+
+def _shade_mask_into_crop(
+    crop: np.ndarray,
+    mask: np.ndarray,
+    color: tuple[int, int, int],
+) -> None:
+    if not mask.any():
+        return
+    # Distance transform at half resolution: cylinder shading is low-frequency.
+    small = cv2.resize(
+        mask,
+        (max(1, mask.shape[1] // 2), max(1, mask.shape[0] // 2)),
+        interpolation=cv2.INTER_AREA,
+    )
+    dist = cv2.distanceTransform(small, cv2.DIST_L2, 5)
+    peak = max(1.0, float(dist.max()))
+    shade = 0.68 + 0.40 * np.sqrt(np.clip(dist / peak, 0.0, 1.0))
+    shade = cv2.resize(shade, (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_LINEAR)
+    region = mask > 0
+    for c in range(3):
+        channel = np.clip(color[c] * shade, 0, 255).astype(np.uint8)
+        crop[:, :, c] = np.where(region, channel, crop[:, :, c])
+    crop[:, :, 3] = np.where(region, 255, crop[:, :, 3])
 
 
 def render_shaded_sleeves(
@@ -265,74 +335,73 @@ def render_shaded_sleeves(
 ) -> np.ndarray:
     """Render jacket sleeves + shirt cuffs as BGRA with cylinder shading.
 
-    Shading comes from a distance transform of the sleeve mask: bright at
-    the arm centerline, darker toward the silhouette edges, plus a soft
-    crease darkening near the elbow. The shirt cuff shows beyond the jacket
-    sleeve at the wrist. Hands are composited in front by the caller.
+    Each arm is shaded in its own tight clipped ROI so crossed/overlapping
+    sleeves keep a clean cylinder edge seam instead of merging into one blob,
+    and arms outside the frame safely return a transparent image.
     """
     fh, fw = frame_shape
-    if not arms:
-        return np.zeros((fh, fw, 4), dtype=np.uint8)
-    # Render in the arms' bounding box only (distance transform is the
-    # expensive part; full-frame at 1080p is ~70 ms).
-    pad = int(shoulder_width * 0.30) + 8
-    pts_all = [arm.shoulder for arm in arms] + [arm.elbow for arm in arms] + \
-        [arm.wrist for arm in arms if arm.wrist is not None]
-    x0 = max(0, int(min(p[0] for p in pts_all)) - pad)
-    x1 = min(fw, int(max(p[0] for p in pts_all)) + pad)
-    y0 = max(0, int(min(p[1] for p in pts_all)) - pad)
-    y1 = min(fh, int(max(p[1] for p in pts_all)) + pad)
-    crop_shape = (y1 - y0, x1 - x0)
+    if fh <= 0 or fw <= 0 or not arms:
+        return np.zeros((max(0, fh), max(0, fw), 4), dtype=np.uint8)
 
-    def _shift(pt):
-        return (pt[0] - x0, pt[1] - y0)
-
-    from types import SimpleNamespace
-    arms = [SimpleNamespace(
-        shoulder=_shift(a.shoulder), elbow=_shift(a.elbow),
-        wrist=_shift(a.wrist) if a.wrist is not None else None) for a in arms]
-    jacket_mask = np.zeros(crop_shape, dtype=np.uint8)
-    cuff_mask = np.zeros(crop_shape, dtype=np.uint8)
+    out = np.zeros((fh, fw, 4), dtype=np.uint8)
     sh_r = shoulder_width * 0.205 * width_scale
     el_r = shoulder_width * 0.16 * width_scale
     wr_r = shoulder_width * 0.118 * width_scale
+    pad = int(math.ceil(max(sh_r, el_r, wr_r))) + 10
 
     for arm in arms:
-        jacket_mask = cv2.bitwise_or(
-            jacket_mask, _tapered_limb_mask(crop_shape, arm.shoulder, arm.elbow, sh_r, el_r))
-        if arm.wrist is not None:
-            ex, ey = arm.elbow
-            wx, wy = arm.wrist
-            sleeve_end = (ex + (wx - ex) * 0.88, ey + (wy - ey) * 0.88)
-            cuff_end = (ex + (wx - ex) * 0.97, ey + (wy - ey) * 0.97)
-            jacket_mask = cv2.bitwise_or(
-                jacket_mask, _tapered_limb_mask(crop_shape, arm.elbow, sleeve_end, el_r, wr_r))
-            cuff_mask = cv2.bitwise_or(
-                cuff_mask, _tapered_limb_mask(
-                    crop_shape, sleeve_end, cuff_end, wr_r * 0.92, wr_r * 0.88))
-
-    crop = np.zeros((crop_shape[0], crop_shape[1], 4), dtype=np.uint8)
-    for mask, color in ((cuff_mask, cuff_bgr), (jacket_mask, jacket_bgr)):
-        if not mask.any():
+        pts_arm = [arm.shoulder, arm.elbow] + ([arm.wrist] if arm.wrist is not None else [])
+        x0 = max(0, int(math.floor(min(p[0] for p in pts_arm))) - pad)
+        x1 = min(fw, int(math.ceil(max(p[0] for p in pts_arm))) + pad)
+        y0 = max(0, int(math.floor(min(p[1] for p in pts_arm))) - pad)
+        y1 = min(fh, int(math.ceil(max(p[1] for p in pts_arm))) + pad)
+        if x1 <= x0 or y1 <= y0:
             continue
-        # Distance transform at half resolution: shading is low-frequency.
-        small = cv2.resize(mask, (max(1, mask.shape[1] // 2), max(1, mask.shape[0] // 2)),
-                           interpolation=cv2.INTER_AREA)
-        dist = cv2.distanceTransform(small, cv2.DIST_L2, 5)
-        peak = max(1.0, float(dist.max()))
-        # Cylinder shading: 0.68 at edges -> 1.08 near centerline.
-        shade = 0.68 + 0.40 * np.sqrt(np.clip(dist / peak, 0.0, 1.0))
-        shade = cv2.resize(shade, (mask.shape[1], mask.shape[0]),
-                           interpolation=cv2.INTER_LINEAR)
-        region = mask > 0
-        for c in range(3):
-            channel = np.clip(color[c] * shade, 0, 255).astype(np.uint8)
-            crop[:, :, c] = np.where(region, channel, crop[:, :, c])
-        crop[:, :, 3] = np.where(region, 255, crop[:, :, 3])
-    # Feather silhouette edges slightly to avoid a cut-out look.
-    crop[:, :, 3] = cv2.GaussianBlur(crop[:, :, 3], (5, 5), 0)
-    out = np.zeros((fh, fw, 4), dtype=np.uint8)
-    out[y0:y1, x0:x1] = crop
+        crop_shape = (y1 - y0, x1 - x0)
+
+        def _shift(pt: tuple[float, float]) -> tuple[float, float]:
+            return (pt[0] - x0, pt[1] - y0)
+
+        sh = _shift(arm.shoulder)
+        el = _shift(arm.elbow)
+        jacket_mask = _tapered_limb_mask(crop_shape, sh, el, sh_r, el_r, cap_p1=True, cap_p2=True)
+        cuff_mask = np.zeros(crop_shape, dtype=np.uint8)
+
+        if arm.wrist is not None:
+            wr = _shift(arm.wrist)
+            dx, dy = wr[0] - el[0], wr[1] - el[1]
+            forearm_len = math.hypot(dx, dy)
+            if forearm_len >= 4.0:
+                ux, uy = dx / forearm_len, dy / forearm_len
+                cuff_stop = forearm_len * 0.97
+                cuff_len = min(cuff_stop * 0.35, max(5.0, forearm_len * 0.09))
+                sleeve_dist = max(0.0, cuff_stop - cuff_len)
+                sleeve_end = (el[0] + ux * sleeve_dist, el[1] + uy * sleeve_dist)
+                cuff_end = (el[0] + ux * cuff_stop, el[1] + uy * cuff_stop)
+                # Straight sleeve opening at sleeve_end; cuff sits on top from
+                # sleeve_end to cuff_end so foreshortened elbows cannot swallow it.
+                jacket_mask = cv2.bitwise_or(
+                    jacket_mask,
+                    _tapered_limb_mask(crop_shape, el, sleeve_end, el_r, wr_r, cap_p1=True, cap_p2=False),
+                )
+                cuff_mask = _tapered_limb_mask(
+                    crop_shape, sleeve_end, cuff_end, wr_r * 0.92, wr_r * 0.88, cap_p1=False, cap_p2=False
+                )
+            else:
+                cuff_mask = _tapered_limb_mask(
+                    crop_shape, wr, wr, wr_r * 0.90, wr_r * 0.90, cap_p1=True, cap_p2=True
+                )
+
+        arm_crop = np.zeros((crop_shape[0], crop_shape[1], 4), dtype=np.uint8)
+        _shade_mask_into_crop(arm_crop, jacket_mask, jacket_bgr)
+        _shade_mask_into_crop(arm_crop, cuff_mask, cuff_bgr)
+        arm_crop[:, :, 3] = cv2.GaussianBlur(arm_crop[:, :, 3], (5, 5), 0)
+
+        a = arm_crop[:, :, 3:4].astype(np.float32) / 255.0
+        dst = out[y0:y1, x0:x1]
+        dst[:, :, :3] = (a * arm_crop[:, :, :3] + (1.0 - a) * dst[:, :, :3]).astype(np.uint8)
+        dst[:, :, 3] = np.maximum(dst[:, :, 3], arm_crop[:, :, 3])
+
     return out
 
 

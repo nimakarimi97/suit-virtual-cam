@@ -329,21 +329,17 @@ class SuitVisionPipeline:
         if self.config.enable_hand_occlusion and hands_px:
             dilation = max(5, int(placement.shoulder_width * 0.022))
             hand_mask = hand_foreground_mask(frame_shape, hands_px, dilation_px=dilation)
-            if person is not None:
-                # Boost the matte inside the hand hull: segmentation often
-                # under-segments fingers, and clipped fingers are the worst
-                # artifact. Background between fingers stays garment because
-                # the matte there is near zero.
-                hand_mask = hand_mask * np.clip(person * 1.6, 0.0, 1.0)
             fg = np.maximum(fg, hand_mask)
         elif self.config.enable_hand_occlusion and placement.raised_hand_centers:
             # Fallback when the hand model found nothing: wrist circles.
+            wrist_mask = np.zeros((fh, fw), dtype=np.float32)
             radius = max(14, int(placement.shoulder_width * 0.115))
             for hx, hy in placement.raised_hand_centers:
-                cv2.circle(fg, (int(hx), int(hy)), radius, 1.0, -1)
+                cv2.circle(wrist_mask, (int(hx), int(hy)), radius, 1.0, -1)
             if person is not None:
-                fg = fg * np.clip(person * 1.4, 0.0, 1.0)
-            fg = cv2.GaussianBlur(fg, (9, 9), 0)
+                wrist_mask = wrist_mask * np.clip(person * 1.4, 0.0, 1.0)
+            wrist_mask = cv2.GaussianBlur(wrist_mask, (9, 9), 0)
+            fg = np.maximum(fg, wrist_mask)
         return np.clip(fg, 0.0, 1.0).astype(np.float32)
 
     @staticmethod
