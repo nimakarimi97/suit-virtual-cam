@@ -1,0 +1,15 @@
+# Dependabot is configured but DISABLED for now (Nima, 2026-12-18):
+# open-pull-requests-limit: 0 stops Dependabot opening update PRs while
+# keeping the configuration. To enable later, raise the limits (e.g. to 5).
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0

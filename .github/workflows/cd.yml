@@ -1,0 +1,59 @@
+name: CD (Windows build & release)
+
+# Continuous delivery:
+# - push to master / manual run  -> build portable ZIP (+ installer) as artifacts
+# - tag v* (e.g. v0.2.0)         -> same build, published as a GitHub Release
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows portable ZIP + installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Inno Setup (per-user installer authoring)
+        run: choco install innosetup -y --no-progress
+        continue-on-error: true
+      - name: Build app (PyInstaller) + portable ZIP (+ installer if Inno present)
+        shell: pwsh
+        run: |
+          $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SuitVirtualCam-windows-${{ github.ref_name }}
+          path: |
+            dist/SuitVirtualCam-portable.zip
+            dist/SuitVirtualCam-Setup.exe
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SuitVirtualCam-portable.zip
+            dist/SuitVirtualCam-Setup.exe
+          generate_release_notes: true
+          body: |
+            Windows build (10/11, x64). The installer is per-user (no admin for
+            the app itself) and unsigned, so SmartScreen will warn on first run.
+            The virtual camera currently comes from OBS Virtual Camera, which is
+            a separate install that typically needs admin once. See
+            packaging/windows/README_WINDOWS.md.

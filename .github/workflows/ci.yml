@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [master, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install test dependencies (no MediaPipe/camera needed)
+        run: pip install numpy pillow opencv-python-headless ruff
+      - name: Lint
+        run: ruff check src assets tools tests
+      - name: Compile check
+        run: python -m compileall -q src assets tools tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Synthetic benchmark (smoke)
+        run: python tools/benchmark.py --frames 20
+
+  windows-package:
+    name: Windows package (Python 3.12)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build portable ZIP and per-user installer
+        shell: pwsh
+        run: |
+          $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1
+          if (!(Test-Path dist\SuitVirtualCam-portable.zip)) {
+            throw "Portable ZIP was not created."
+          }
+          if (!(Test-Path dist\SuitVirtualCam-Setup.exe)) {
+            throw "Per-user installer was not created."
+          }
