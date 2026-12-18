@@ -86,6 +86,9 @@ plus the 10 `--theme` combinations and `--jacket/--shirt/--tie` overrides.
 - Hands/fingers are tracked with MediaPipe Hand Landmarker and always render
   in front of the garment; the garment fades out smoothly if tracking is lost.
 - Camera hot-unplug/stall triggers an automatic reopen instead of a frozen frame.
+- The Python collar and lapels follow shoulder width/slope and approximate
+  torso rotation; custom PNGs should use the procedural artwork's layout
+  (collar band at y=75/860). Real-camera fit still needs visual validation.
 
 ## Docs
 - [Improvement plan & audit](docs/IMPROVEMENT_PLAN.md)

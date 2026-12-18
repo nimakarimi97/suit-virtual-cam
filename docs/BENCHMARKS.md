@@ -9,10 +9,9 @@
 - `tools/benchmark.py` — synthetic, camera-free: garment generation,
   matte refinement, hand mask, sleeve shading, blending, lighting, and grain
   at 720p/1080p. Run: `python tools/benchmark.py --frames 200`
-- On-device (must be captured on the target Windows laptop, not claimed
-  here): end-to-end FPS/latency/CPU with `--preview --show-fps --profile`,
-  in Teams (new client), Google Meet (Chrome/Edge) and Zoom, on Windows
-  10 and 11.
+- On-device (not claimed here): end-to-end FPS/latency/CPU with
+  `--preview --show-fps --profile`, in Teams (new client), Google Meet
+  (Chrome/Edge) and Zoom on the target macOS and Windows laptops.
 
 ## Results
 Measured on 2026-12-18 with Python 3.15.0, NumPy 2.5.5, OpenCV 5.1.0,
@@ -45,7 +44,21 @@ not evidence that 1080p30, <50 ms added latency, or <25% CPU is achievable
 on the target Windows laptop. No Windows camera, conferencing-app, or
 integrated-GPU tests were run here.
 
+For the collar-fit change, another 100-frame run on the same Mac measured
+listed-stage subtotals of 14.28/12.79 ms before and 8.84/12.22 ms after
+at 720p/1080p respectively. These noisy subtotals exclude the changed
+placement, warp and foreground-mask stages, so they do not measure the cost
+or performance impact of the collar change.
+
 ## Manual test checklist (per release)
+- [ ] macOS: grant Camera permission, run
+      `./run.sh --preview --no-virtual-cam --show-fps --profile`, and check
+      collar, lapels and tie while turning/tilting, leaning and changing distance.
+      Record FPS, added latency, CPU, resolution and hardware.
+- [ ] macOS: start OBS Virtual Camera and run
+      `./run.sh --preview --show-fps --profile`; select OBS Virtual Camera in
+      Teams, Meet (Chrome/Edge) and Zoom. Check camera reconnect and the
+      appearance matrix below. OBS installation/permissions may require approval.
 - [ ] Windows 10 and Windows 11: Teams (new), Meet (Chrome), Meet (Edge),
       Zoom: camera selectable, 720p/1080p, no frozen frame after sleep/resume.
 - [ ] Camera hot-unplug/replug during capture; verify reopen is throttled and

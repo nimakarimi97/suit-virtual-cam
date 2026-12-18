@@ -10,7 +10,7 @@ webcam (OpenCV CAP_DSHOW / AVFoundation)
        2. MediaPipe Face Landmarker (jaw contour, chin, nose)
        3. MediaPipe Hand Landmarker (21 landmarks x 2 hands)
        4. One-Euro smoothing per landmark (+ velocity prediction for wrists)
-       5. Garment placement (affine torso warp) + shaded sleeve rendering
+       5. Garment placement (pose-fitted perspective torso warp) + shaded sleeve rendering
        6. Lighting match (smoothed gain/tint from face, grain matching)
        7. Foreground occlusion matte: head/jaw, neck, hands (hull+dilation),
           intersected/refined with person segmentation, temporally smoothed
@@ -35,6 +35,12 @@ Layer order: shirt, tie, jacket, sleeves; then the real foreground
 - `assets/generate_suit.py` — procedural garment generator (placeholder art:
   weave texture, shading, stitching, tie pattern). Replace with real assets
   behind the same `build_suit_rgba` interface / `--suit` PNG option.
+
+The Python torso warp anchors the authored collar band to the calculated neck
+position, follows shoulder width and roll, and uses shoulder/nose depth as
+bounded yaw/pitch cues. The neck mask ends at the collar so the tie knot can
+remain visible. Custom PNGs use the same normalized layout as the procedural
+artwork (collar band at y=75/860); this is a 2D approximation, not a 3D fit.
 
 ## Models
 Downloaded on first run into `models/` (gitignored): pose landmarker lite,
