@@ -1,4 +1,11 @@
-"""Modular suit, shirt, and tie PNG generator with 10 curated themes."""
+"""Modular suit, shirt, and tie PNG generator with 10 curated themes.
+
+The artwork is PROCEDURALLY GENERATED placeholder art: flat garment shapes
+with a synthetic wool-weave texture, gradient shading, stitching and tie
+patterning so the overlay reads as fabric instead of solid-color polygons.
+It is not a photograph and not a 3D render. Replace it with photographed or
+PBR 3D assets (same BGRA output / ``--suit`` PNG interface) for final quality.
+"""
 
 from pathlib import Path
 import numpy as np
@@ -55,6 +62,17 @@ THEMES = {
 }
 
 
+# Named presets requested for the product UI: (jacket, shirt, tie).
+# ``None`` jacket means shirt (+ optional tie) only.
+PRESETS = {
+    "navy_suit": ("navy", "crisp_white", "burgundy"),
+    "charcoal_suit": ("charcoal", "crisp_white", "royal_blue"),
+    "black_tuxedo": ("jet_black", "crisp_white", "black"),
+    "shirt_and_tie": (None, "sky_blue", "navy"),
+    "shirt_only": (None, "crisp_white", "none"),
+}
+
+
 def _scale_rgb(rgb: tuple[int, int, int], factor: float) -> tuple[int, int, int, int]:
     return (
         min(255, max(0, int(rgb[0] * factor))),
@@ -64,8 +82,50 @@ def _scale_rgb(rgb: tuple[int, int, int], factor: float) -> tuple[int, int, int,
     )
 
 
+def _apply_fabric_texture(rgba: np.ndarray, seed: int = 7) -> np.ndarray:
+    """Add wool-weave luminance, herringbone blocks and soft form shading.
+
+    Deterministic (fixed seed) so visual-regression tests are stable. Only
+    pixels with alpha > 0 are touched; alpha itself is preserved.
+    """
+    h, w = rgba.shape[:2]
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    # Fine plain weave: alternating warp/weft threads.
+    weave = 0.5 + 0.5 * np.sin(xx * np.pi) * np.sin(yy * np.pi)
+    # Herringbone: diagonal twill flipping direction in vertical bands.
+    band = ((xx // 28) % 2) * 2 - 1
+    twill = 0.5 + 0.5 * np.sin((xx + band * yy) * 0.9)
+    grain = rng.normal(0.0, 1.0, (h, w)).astype(np.float32)
+    # Soft form shading: brighter at chest center/top, darker at the sides
+    # and hem, so the torso reads as a curved surface, not a flat cutout.
+    cx = w / 2.0
+    form = 1.06 - 0.20 * ((xx - cx) / cx) ** 2 - 0.10 * (yy / h)
+    luminance = form * (0.965 + 0.035 * weave + 0.025 * twill + 0.012 * grain)
+    out = rgba.astype(np.float32)
+    alpha = out[:, :, 3:4] / 255.0
+    out[:, :, :3] = np.clip(out[:, :, :3] * (1.0 + (luminance[:, :, None] - 1.0) * alpha), 0, 255)
+    return out.astype(np.uint8)
+
+
+def _dashed_line(draw, p1, p2, fill, dash: int = 7, gap: int = 5, width: int = 2) -> None:
+    """Draw a stitching-style dashed line (lapel edge, buttonholes)."""
+    x1, y1 = p1
+    x2, y2 = p2
+    length = max(1.0, float(np.hypot(x2 - x1, y2 - y1)))
+    steps = int(length // (dash + gap)) + 1
+    for i in range(steps):
+        t0 = i * (dash + gap) / length
+        t1 = min(1.0, t0 + dash / length)
+        draw.line(
+            [(x1 + (x2 - x1) * t0, y1 + (y2 - y1) * t0),
+             (x1 + (x2 - x1) * t1, y1 + (y2 - y1) * t1)],
+            fill=fill, width=width,
+        )
+
+
 def build_suit_rgba(
-    jacket: str = "navy",
+    jacket: str | None = "navy",
     shirt: str = "crisp_white",
     tie: str = "burgundy",
     width: int = 1000,
@@ -73,11 +133,19 @@ def build_suit_rgba(
 ) -> np.ndarray:
     """Render a shaded suit, shirt, and tie as an OpenCV BGRA numpy array."""
     from PIL import Image, ImageDraw, ImageFilter
-    j_rgb = JACKET_COLORS[jacket]
+
+    if (width, height) != (1000, 860):
+        # Garment geometry is authored on a 1000x860 canvas; render then scale.
+        base = build_suit_rgba(jacket=jacket, shirt=shirt, tie=tie)
+        rgba = base[:, :, [2, 1, 0, 3]]
+        resized = Image.fromarray(rgba, "RGBA").resize((width, height), Image.LANCZOS)
+        return np.array(resized, dtype=np.uint8)[:, :, [2, 1, 0, 3]]
     s_rgb = SHIRT_COLORS[shirt]
+    # Shirt-only presets render the jacket shapes in shirt fabric.
+    j_rgb = JACKET_COLORS[jacket] if jacket is not None else s_rgb
     t_rgb = TIE_COLORS[tie]
 
-    lapel_factor = 0.92 if jacket in ("ivory", "camel") else 1.28
+    lapel_factor = 0.94 if jacket is None else (0.92 if jacket in ("ivory", "camel") else 1.28)
     jacket_rgba = (*j_rgb, 255)
     lapel_rgba = _scale_rgb(j_rgb, lapel_factor)
     edge_rgba = _scale_rgb(j_rgb, 0.72)
@@ -246,20 +314,49 @@ def build_suit_rgba(
         outline=edge_rgba,
     )
 
-    # 6. Pocket square
-    draw.polygon(
-        [
-            (cx + 195, neck_y + 310),
-            (cx + 228, neck_y + 282),
-            (cx + 258, neck_y + 305),
-            (cx + 288, neck_y + 286),
-            (cx + 305, neck_y + 318),
-        ],
-        fill=shirt_rgba,
-    )
-    draw.rectangle([cx + 190, neck_y + 312, cx + 310, neck_y + 326], fill=edge_rgba)
+    # 6. Pocket square (jacket presets only)
+    if jacket is not None:
+        draw.polygon(
+            [
+                (cx + 195, neck_y + 310),
+                (cx + 228, neck_y + 282),
+                (cx + 258, neck_y + 305),
+                (cx + 288, neck_y + 286),
+                (cx + 305, neck_y + 318),
+            ],
+            fill=shirt_rgba,
+        )
+        draw.rectangle([cx + 190, neck_y + 312, cx + 310, neck_y + 326], fill=edge_rgba)
 
-    rgba = np.array(img, dtype=np.uint8)
+    # 7. Stitching along lapel edges + buttonhole (jacket presets only)
+    if jacket is not None:
+        stitch = _scale_rgb(j_rgb, 1.55)
+        _dashed_line(draw, (cx - 104, neck_y + 26), (cx - 182, neck_y + 150), stitch)
+        _dashed_line(draw, (cx - 182, neck_y + 150), (cx - 26, neck_y + 352), stitch)
+        _dashed_line(draw, (cx + 104, neck_y + 26), (cx + 182, neck_y + 150), stitch)
+        _dashed_line(draw, (cx + 182, neck_y + 150), (cx + 26, neck_y + 352), stitch)
+        _dashed_line(draw, (cx - 150, neck_y + 150), (cx - 118, neck_y + 142), stitch)
+
+    # 8. Tie diagonal stripes + silk sheen, masked to the tie blade
+    if t_rgb is not None:
+        tie_mask = Image.new("L", (width, height), 0)
+        tie_bottom = neck_y + 372 if jacket is not None else height - 30
+        ImageDraw.Draw(tie_mask).polygon(
+            [(cx - 18, neck_y + 72), (cx + 18, neck_y + 72),
+             (cx + 38, tie_bottom), (cx - 38, tie_bottom)],
+            fill=255,
+        )
+        stripes = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        s_draw = ImageDraw.Draw(stripes)
+        stripe_rgba = (*_scale_rgb(t_rgb, 1.35)[:3], 90)
+        for offset in range(-height, height, 46):
+            s_draw.line([(cx - 60, neck_y + offset), (cx + 60, neck_y + offset + 70)],
+                        fill=stripe_rgba, width=13)
+        stripes.putalpha(Image.composite(
+            stripes.split()[3], Image.new("L", (width, height), 0), tie_mask))
+        img = Image.alpha_composite(img, stripes)
+
+    rgba = _apply_fabric_texture(np.array(img, dtype=np.uint8))
     # Convert RGBA -> BGRA for OpenCV
     return rgba[:, :, [2, 1, 0, 3]]
 
