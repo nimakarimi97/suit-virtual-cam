@@ -62,7 +62,7 @@ laptop (see `docs/BENCHMARKS.md`). No numbers are claimed until then.
 - [x] CLI: panic key (raw camera instantly), garment toggle, settings
       persistence, camera hot-unplug reconnect, preset selection.
 - [x] Tests for matte/hand/fade/lighting/garment; synthetic benchmark;
-      GitHub Actions CI (Ubuntu + Windows, Python 3.11/3.12).
+      GitHub Actions CI (Ubuntu, Windows and macOS, Python 3.11/3.12).
 - [x] Windows packaging: PyInstaller spec + per-user Inno Setup script
       (installs to user profile, no admin for the app itself) + portable
       ZIP script. Virtual camera honesty below.
