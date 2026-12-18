@@ -41,14 +41,21 @@ class ThreadedCapture:
         return self._opened
 
     def _reader(self) -> None:
-        while self._running:
-            ok, frame = self._cap.read()
-            if ok and frame is not None:
-                with self._lock:
-                    self._frame = frame
-                    self._last_frame_t = time.monotonic()
-            else:
-                time.sleep(0.02)
+        try:
+            while self._running:
+                ok, frame = self._cap.read()
+                if ok and frame is not None:
+                    with self._lock:
+                        if self._running:
+                            self._frame = frame
+                            self._last_frame_t = time.monotonic()
+                else:
+                    time.sleep(0.02)
+        finally:
+            cap, self._cap = self._cap, None
+            self._opened = False
+            if cap is not None:
+                cap.release()
 
     @property
     def stale_seconds(self) -> float:
@@ -59,20 +66,21 @@ class ThreadedCapture:
         with self._lock:
             return None if self._frame is None else self._frame.copy()
 
-    def stop(self) -> None:
+    def stop(self, timeout_s: float = 1.0) -> bool:
         self._running = False
+        with self._lock:
+            self._frame = None
         if self._thread is not None:
-            self._thread.join(timeout=1.0)
-            thread_alive = self._thread.is_alive()
+            self._thread.join(timeout=timeout_s)
+            if self._thread.is_alive():
+                self._opened = False
+                return False
             self._thread = None
-        else:
-            thread_alive = False
-        # Only release if the reader thread exited; releasing concurrently with a
-        # blocked driver read() is unsafe in OpenCV C++.
-        if not thread_alive and self._cap is not None:
+        elif self._cap is not None:
             self._cap.release()
             self._cap = None
         self._opened = False
+        return True
 
 
 def parse_args() -> argparse.Namespace:
@@ -135,16 +143,22 @@ def _rgb_to_bgr(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
 def _load_settings(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+    except FileNotFoundError:
         return {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        print(f"Warning: could not load settings from {path}: {exc}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"Warning: settings file {path} must contain a JSON object.", file=sys.stderr)
+        return {}
+    return data
 
 
 def _save_settings(path: Path, settings: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    except Exception as exc:  # settings are best-effort, never crash the cam
+    except (OSError, TypeError, ValueError) as exc:  # settings are best-effort, never crash the cam
         print(f"Warning: could not save settings: {exc}", file=sys.stderr)
 
 
@@ -289,14 +303,20 @@ def main() -> int:
                 last_reconnect_t = time.monotonic()
                 print("Camera stalled; attempting to reopen...", file=sys.stderr)
                 if reader is not None:
-                    reader.stop()
-                    reader = None
-                new_cap = open_webcam(args.camera, args.width, args.height, args.fps)
-                if new_cap.isOpened():
-                    reader = ThreadedCapture(new_cap)
-                    pipeline.reset_temporal_state()
-                else:
-                    new_cap.release()
+                    if reader.stop():
+                        reader = None
+                    else:
+                        print(
+                            "Camera reader is still blocked; delaying reopen until it exits.",
+                            file=sys.stderr,
+                        )
+                if reader is None:
+                    new_cap = open_webcam(args.camera, args.width, args.height, args.fps)
+                    if new_cap.isOpened():
+                        reader = ThreadedCapture(new_cap)
+                        pipeline.reset_temporal_state()
+                    else:
+                        new_cap.release()
 
             frame = reader.read() if reader is not None else None
             if frame is None:
@@ -388,8 +408,11 @@ def main() -> int:
             "collar_offset": collar_offset, "width_scale": width_scale,
         })
         pipeline.close()
-        if reader is not None:
-            reader.stop()
+        if reader is not None and not reader.stop():
+            print(
+                "Camera reader did not stop; its capture will be released when the driver read exits.",
+                file=sys.stderr,
+            )
         if vcam is not None:
             try:
                 vcam.close()

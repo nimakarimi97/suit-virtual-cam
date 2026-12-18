@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -48,7 +51,10 @@ class TestSuitCamHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "settings.json"
             p.write_text("[1, 2, 3]", encoding="utf-8")
-            self.assertEqual(suit_cam._load_settings(p), {})
+            warning = StringIO()
+            with redirect_stderr(warning):
+                self.assertEqual(suit_cam._load_settings(p), {})
+            self.assertIn("must contain a JSON object", warning.getvalue())
 
             p.write_text('{"preset": "shirt_and_tie", "collar_offset": "bad"}', encoding="utf-8")
             loaded = suit_cam._load_settings(p)
@@ -84,6 +90,38 @@ class TestSuitCamHelpers(unittest.TestCase):
         self.assertIsNone(reader._thread)
         reader.stop()
         closed_cap.release.assert_called_once()
+
+    def test_blocked_capture_is_retained_until_reader_releases_it(self):
+        entered_read = threading.Event()
+        unblock_read = threading.Event()
+
+        class BlockingCapture:
+            def __init__(self):
+                self.release_count = 0
+
+            def isOpened(self):
+                return True
+
+            def read(self):
+                entered_read.set()
+                unblock_read.wait()
+                return False, None
+
+            def release(self):
+                self.release_count += 1
+                unblock_read.set()
+
+        cap = BlockingCapture()
+        reader = suit_cam.ThreadedCapture(cap)
+        self.assertTrue(entered_read.wait(timeout=1.0))
+        self.assertFalse(reader.stop(timeout_s=0.01))
+        self.assertIs(reader._cap, cap)
+        self.assertEqual(cap.release_count, 0)
+
+        unblock_read.set()
+        self.assertTrue(reader.stop(timeout_s=1.0))
+        self.assertIsNone(reader._cap)
+        self.assertEqual(cap.release_count, 1)
 
 
 if __name__ == "__main__":
