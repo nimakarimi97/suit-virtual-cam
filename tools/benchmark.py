@@ -21,9 +21,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "assets"))
 
+from generate_suit import build_suit_rgba  # noqa: E402
+
 from compositing import blend_over, hand_foreground_mask, refine_person_matte, render_shaded_sleeves  # noqa: E402
 from filters import ArmChain  # noqa: E402
-from generate_suit import build_suit_rgba  # noqa: E402
 
 
 def _bench(name: str, fn, frames: int) -> float:
@@ -43,7 +44,7 @@ def main() -> int:
     frames = max(10, args.frames)
 
     t0 = time.perf_counter()
-    suit = build_suit_rgba()
+    build_suit_rgba()
     print(f"{'garment generation (once)':34s} {(time.perf_counter() - t0) * 1000:7.2f} ms")
 
     for label, (h, w) in (("720p", (720, 1280)), ("1080p", (1080, 1920))):
