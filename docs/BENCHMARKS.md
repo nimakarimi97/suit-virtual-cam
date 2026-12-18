@@ -24,22 +24,22 @@ the current ROI implementation in the same environment.
 
 | Resolution | Baseline listed stages | Current listed stages | Notes |
 |------------|------------------------|-----------------------|-------|
-| 720p (1280x720) | 12.30 ms/frame | 8.98 ms/frame | Current subtotal includes matte, hand mask, ROI sleeve shading, frame copy + ROI blend, lighting LUT and active-ROI grain; baseline subtotal covered matte, hand mask, full-frame sleeves and full-frame blend only. |
-| 1080p (1920x1080) | 19.57 ms/frame | 12.71 ms/frame | Same stage scope difference; both exclude inference, foreground-mask composition, and torso warp. |
+| 720p (1280x720) | 12.30 ms/frame | 9.29 ms/frame | Current subtotal includes matte, hand mask, ROI sleeve shading, frame copy + ROI blend, lighting LUT and active-ROI grain; baseline subtotal covered matte, hand mask, full-frame sleeves and full-frame blend only. |
+| 1080p (1920x1080) | 19.57 ms/frame | 12.17 ms/frame | Same stage scope difference; both exclude inference, foreground-mask composition, and torso warp. |
 
 Per-stage measurements (baseline -> current, ms/frame):
 
 | Stage | 720p | 1080p |
 |-------|------|-------|
-| Matte refinement | 1.43 -> 0.47 | 1.59 -> 1.17 |
-| Hand mask (one synthetic hand) | 0.29 -> 0.28 | 0.46 -> 0.39 |
-| Sleeve shading (full-frame -> ROI) | 10.09 -> 6.24 | 14.90 -> 6.69 |
-| Blend (full frame -> frame copy + ROI blend) | 0.48 -> 0.35 | 2.61 -> 0.72 |
+| Matte refinement | 1.43 -> 0.50 | 1.59 -> 1.03 |
+| Hand mask (one synthetic hand) | 0.29 -> 0.30 | 0.46 -> 0.37 |
+| Sleeve shading (full-frame -> ROI) | 10.09 -> 6.60 | 14.90 -> 6.68 |
+| Blend (full frame -> frame copy + ROI blend) | 0.48 -> 0.34 | 2.61 -> 0.71 |
 
 Additional current-run comparisons on the cropped garment layer:
-lighting LUT vs prior NumPy multiply was 0.06 vs 1.89 ms/frame at 720p and
-0.09 vs 4.37 ms/frame at 1080p; active-ROI grain vs full-crop grain was
-1.58 vs 2.88 ms/frame at 720p and 3.65 vs 6.71 ms/frame at 1080p. The
+lighting LUT vs prior NumPy multiply was 0.07 vs 1.85 ms/frame at 720p and
+0.09 vs 4.16 ms/frame at 1080p; active-ROI grain vs full-crop grain was
+1.49 vs 2.89 ms/frame at 720p and 3.30 vs 6.49 ms/frame at 1080p. The
 current listed-stage subtotal remains a synthetic partial pipeline; it is
 not evidence that 1080p30, <50 ms added latency, or <25% CPU is achievable
 on the target Windows laptop. No Windows camera, conferencing-app, or
