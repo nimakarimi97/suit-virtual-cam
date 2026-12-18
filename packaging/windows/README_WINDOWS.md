@@ -17,7 +17,9 @@ builds `dist\SuitVirtualCam-Setup.exe` from `installer.iss`.
   OBS Studio install and typically *does* require admin once. Select
   **OBS Virtual Camera** in Teams/Meet/Zoom.
 - **Windows 11 native path (planned, not yet implemented):** a small native
-  helper using `MFCreateVirtualCamera` (Win11 22H2+) so no OBS is needed.
+  helper using `MFCreateVirtualCamera` (documented from build 22000 / Windows
+  11 21H2) with `CurrentUser` access, so no OBS is needed. The `AllUsers`
+  scope requires admin, and packaged apps must declare webcam capability.
   Windows 10 has no equivalent user-space API and stays on the OBS route.
 - The installer is **not code-signed** (no certificate configured), so
   Windows SmartScreen will warn on first run ("More info" -> "Run anyway").

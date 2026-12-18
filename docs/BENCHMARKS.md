@@ -7,30 +7,49 @@
 
 ## What is measured where
 - `tools/benchmark.py` — synthetic, camera-free: garment generation,
-  matte refinement, sleeve shading and compositing cost at 720p/1080p.
-  Run: `python tools/benchmark.py --frames 200`
+  matte refinement, hand mask, sleeve shading, blending, lighting, and grain
+  at 720p/1080p. Run: `python tools/benchmark.py --frames 200`
 - On-device (must be captured on the target Windows laptop, not claimed
   here): end-to-end FPS/latency/CPU with `--preview --show-fps --profile`,
   in Teams (new client), Google Meet (Chrome/Edge) and Zoom, on Windows
   10 and 11.
 
 ## Results
-| Date | Machine | OS | Resolution | FPS | Latency | CPU | Notes |
-|------|---------|----|------------|-----|---------|-----|-------|
-| 2026-12-17 | Linux VM, 1.5 shared vCPU (NOT target hardware) | — | 720p | compositing 23-27 ms/frame | — | — | synthetic, inference excluded; see below |
-| 2026-12-17 | Linux VM, 1.5 shared vCPU (NOT target hardware) | — | 1080p | compositing ~49-53 ms/frame | — | — | synthetic, inference excluded; 1080p30 needs the real laptop check |
+Measured on 2026-12-18 with Python 3.15.0, NumPy 2.5.5, OpenCV 5.1.0,
+macOS 27.3, Apple M5 (arm64). These are synthetic compositing timings, not
+camera, MediaPipe inference, end-to-end latency, CPU utilization, or Windows
+target-hardware results. Each stage reports the average of 100 timed frames
+after a warm-up; the committed full-frame baseline was run immediately before
+the current ROI implementation in the same environment.
 
-Synthetic compositing subtotal (`tools/benchmark.py --frames 50`): matte
-refinement ~2.3/3.8 ms, hand mask ~1.3/1.7 ms, sleeve shading ~14-16/30 ms,
-blend ~5-7/14 ms at 720p/1080p. Sleeve shading dominates; ROI + half-res
-distance transform already applied. A mid-range laptop CPU is substantially
-faster than this shared VM, but **30 FPS at 1080p is not claimed** until
-measured on hardware with inference included.
+| Resolution | Baseline listed stages | Current listed stages | Notes |
+|------------|------------------------|-----------------------|-------|
+| 720p (1280x720) | 12.30 ms/frame | 8.98 ms/frame | Current subtotal includes matte, hand mask, ROI sleeve shading, frame copy + ROI blend, lighting LUT and active-ROI grain; baseline subtotal covered matte, hand mask, full-frame sleeves and full-frame blend only. |
+| 1080p (1920x1080) | 19.57 ms/frame | 12.71 ms/frame | Same stage scope difference; both exclude inference, foreground-mask composition, and torso warp. |
+
+Per-stage measurements (baseline -> current, ms/frame):
+
+| Stage | 720p | 1080p |
+|-------|------|-------|
+| Matte refinement | 1.43 -> 0.47 | 1.59 -> 1.17 |
+| Hand mask (one synthetic hand) | 0.29 -> 0.28 | 0.46 -> 0.39 |
+| Sleeve shading (full-frame -> ROI) | 10.09 -> 6.24 | 14.90 -> 6.69 |
+| Blend (full frame -> frame copy + ROI blend) | 0.48 -> 0.35 | 2.61 -> 0.72 |
+
+Additional current-run comparisons on the cropped garment layer:
+lighting LUT vs prior NumPy multiply was 0.06 vs 1.89 ms/frame at 720p and
+0.09 vs 4.37 ms/frame at 1080p; active-ROI grain vs full-crop grain was
+1.58 vs 2.88 ms/frame at 720p and 3.65 vs 6.71 ms/frame at 1080p. The
+current listed-stage subtotal remains a synthetic partial pipeline; it is
+not evidence that 1080p30, <50 ms added latency, or <25% CPU is achievable
+on the target Windows laptop. No Windows camera, conferencing-app, or
+integrated-GPU tests were run here.
 
 ## Manual test checklist (per release)
-- [ ] Teams (new), Meet (Chrome), Meet (Edge), Zoom: camera selectable,
-      720p/1080p, no frozen frame after sleep/resume.
-- [ ] Camera hot-unplug/replug; camera busy in another app; resolution change.
+- [ ] Windows 10 and Windows 11: Teams (new), Meet (Chrome), Meet (Edge),
+      Zoom: camera selectable, 720p/1080p, no frozen frame after sleep/resume.
+- [ ] Camera hot-unplug/replug during capture; verify reopen is throttled and
+      the prior capture is released; camera busy in another app; resolution change.
 - [ ] Arms: down, raised, crossed, bent, reaching to camera, gesturing;
       shirt cuff visible at wrist.
 - [ ] Hands: waving, pointing, typing, fist, overlapping, on face, holding

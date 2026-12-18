@@ -57,7 +57,8 @@ laptop (see `docs/BENCHMARKS.md`). No numbers are claimed until then.
 - [x] Pipeline: MediaPipe Hand Landmarker (21 pts x 2 hands) always in
       front of garment; pose segmentation matte refinement + temporal
       smoothing; fade in/out on tracking loss; per-stage profiler timings;
-      adaptive skipping of face/hand inference under load.
+      adaptive skipping of face/hand inference under load; model archives
+      verified against pinned SHA-256 digests.
 - [x] CLI: panic key (raw camera instantly), garment toggle, settings
       persistence, camera hot-unplug reconnect, preset selection.
 - [x] Tests for matte/hand/fade/lighting/garment; synthetic benchmark;
@@ -67,17 +68,57 @@ laptop (see `docs/BENCHMARKS.md`). No numbers are claimed until then.
       ZIP script. Virtual camera honesty below.
 
 ### Virtual camera without admin — honest status
-- **Windows 11**: `MFCreateVirtualCamera` (Media Foundation virtual camera,
-  Win11 22H2+) can register a virtual camera from a packaged app; it needs
-  a COM media source implemented in native code and app packaging/identity.
-  That is a native component, not reachable from pure Python. Planned as a
-  small native helper in a later phase; **not implemented yet**.
+- **Windows 11**: `MFCreateVirtualCamera` is documented from Windows build
+  22000 (Windows 11 21H2) and can register a software camera using
+  `MFVirtualCameraAccess_CurrentUser` without administrator access.
+  `AllUsers` access requires admin; non-admin callers must use permitted
+  camera interface categories. Packaged apps must declare the webcam
+  capability, and all apps remain subject to Windows camera privacy
+  controls. The source must be a native COM Media Foundation media source;
+  Python cannot implement/serve that COM source directly. Planned as a small
+  native helper, **not implemented yet**.
 - **Windows 10**: no equivalent user-space API. DirectShow filters register
   per-user under `HKCU` in some cases, but many hosts only enumerate
   machine-registered devices; reliability is poor.
 - **Today (both)**: OBS Virtual Camera via `pyvirtualcam`. Installing OBS
   typically requires admin once. We do not claim "no admin" for this path.
 - Fallback order stays: MF virtual camera (Win11, future) -> OBS (now).
+
+#### Win11 native helper design (proposal only; no native code in this PR)
+- Build a small x64 native COM media-source component and keep the existing
+  Python/OpenCV pipeline. Register a software camera with
+  `MFCreateVirtualCamera`, stable friendly name/source CLSID,
+  `CurrentUser` access, and an explicitly chosen session or persistent
+  lifetime. Stay within the documented non-admin device categories; do not
+  request `AllUsers`.
+- The COM source exposes `IMFMediaSource`/`IMFMediaStream`, enumerates the
+  supported video media types, and supplies timestamped `IMFSample`s in the
+  format negotiated with Teams/Meet/Zoom. It must handle start/stop, stream
+  events, shutdown, back-pressure, and device removal without blocking the
+  frame-server threads.
+- Python sends its processed BGR frames to the helper through a per-user
+  named pipe or shared-memory single-slot/ring buffer. The helper copies the
+  latest complete frame, drops stale frames rather than queueing latency,
+  converts to the negotiated Media Foundation pixel format, and timestamps
+  samples. The pipe/shared-memory ACL must restrict access to the current
+  user; camera-frame transport remains local.
+- **Packaging/identity is a prototype gate:** the current PyInstaller +
+  Inno Setup app is unpackaged. The API requires a source CLSID; a packaged
+  build must declare webcam capability and provide package COM registration.
+  For the current installer, test whether per-user COM registration is
+  sufficient for activation by the Media Foundation frame server; do not
+  assume machine registration or silently add an admin installer. Confirm
+  behavior with a clean Windows 11 user account and webcam privacy enabled
+  and disabled.
+- `CurrentUser` registration itself does not imply a paid signing
+  certificate, but this repo's unsigned installer will continue to trigger
+  SmartScreen. A trusted public release likely needs an OV/EV code-signing
+  certificate (cost varies); package signing/trust and COM activation must
+  be validated separately. Windows 10 continues to use OBS Virtual Camera,
+  whose installation typically needs admin once.
+- API references: [MFCreateVirtualCamera](https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/nf-mfvirtualcamera-mfcreatevirtualcamera),
+  [MFVirtualCameraAccess](https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/ne-mfvirtualcamera-mfvirtualcameraaccess),
+  and [IMFVirtualCamera](https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/nn-mfvirtualcamera-imfvirtualcamera).
 
 ### Phase 2 (needs target hardware / assets)
 - Photographed or 3D PBR garment assets (4K, alpha/normal/roughness/AO)

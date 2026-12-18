@@ -57,7 +57,9 @@ pip install -r requirements.txt
 .\.venv\Scripts\python.exe src\suit_cam.py --theme executive_navy
 ```
 
-> **Note:** On first run, MediaPipe automatically downloads `pose_landmarker_lite.task` and `face_landmarker.task` into `models/`.
+> **Note:** On first run, MediaPipe downloads the pose, face, and hand task
+> bundles into `models/`; each bundle is verified against a pinned SHA-256
+> digest before it is loaded.
 
 ### Useful CLI Options
 * **List all flags & themes:** `.venv/bin/python src/suit_cam.py --help`

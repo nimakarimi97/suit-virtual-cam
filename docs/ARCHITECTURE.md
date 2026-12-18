@@ -42,10 +42,11 @@ face landmarker, hand landmarker from Google MediaPipe model storage.
 Licenses: see `docs/THIRD_PARTY_LICENSES.md`.
 
 ## Virtual camera
-Current: OBS Virtual Camera through `pyvirtualcam` (BGR frames).
-Planned Windows 11 native helper using `MFCreateVirtualCamera`; Windows 10
-keeps the OBS route. See `docs/IMPROVEMENT_PLAN.md` for the honest
-admin-rights status of each path.
+Current: OBS Virtual Camera through `pyvirtualcam` (BGR frames); installing
+OBS typically needs admin once. Planned Windows 11 native helper using
+`MFCreateVirtualCamera` with current-user access (the all-users scope needs
+admin); Windows 10 keeps the OBS route. See `docs/IMPROVEMENT_PLAN.md` for the
+unimplemented helper design and verified admin-rights status of each path.
 
 ## Performance notes
 - Inference is sequential CPU MediaPipe; face/hand inference is skipped on
