@@ -1,6 +1,12 @@
 # Suit & Tie Virtual Camera (macOS Apple Silicon + Windows)
 
-Real-time formal suit & tie overlay for **Microsoft Teams**, **Google Meet**, and **Zoom** without needing IT admin approval.
+Real-time formal suit & tie overlay for **Microsoft Teams**, **Google Meet**, and **Zoom** on Windows 10/11 and macOS.
+
+> **Admin rights, honestly:** the app itself installs per-user with no admin
+> prompt, but the virtual camera currently comes from **OBS Virtual Camera**,
+> and installing OBS typically needs admin once. A native Windows 11
+> `MFCreateVirtualCamera` helper (no OBS) is planned; Windows 10 has no
+> equivalent user-space API. See `docs/IMPROVEMENT_PLAN.md`.
 
 This repository provides **two implementations**:
 1. **`macos-app/` — Native Apple Silicon App (Best Performance)**
@@ -58,3 +64,34 @@ pip install -r requirements.txt
 * **Test locally without OBS Virtual Camera:** `.venv/bin/python src/suit_cam.py --theme executive_navy --preview --no-virtual-cam --show-fps`
 * **Mix & match jacket, shirt, and tie:** `.venv/bin/python src/suit_cam.py --jacket charcoal --shirt sky_blue --tie crimson`
 * **Select in Teams / Meet:** Choose **OBS Virtual Camera** under **Settings → Devices → Camera** (Teams) or **Settings → Video → Camera** (Google Meet).
+
+
+## Garment presets
+
+![Garment presets](docs/assets/garment_presets.png)
+
+Procedurally generated placeholder artwork (fabric weave texture, stitching,
+tie patterning) — replace with photographed/PBR assets for final quality.
+Presets: `--preset navy_suit|charcoal_suit|black_tuxedo|shirt_and_tie|shirt_only`,
+plus the 10 `--theme` combinations and `--jacket/--shirt/--tie` overrides.
+
+## Preview keys & options
+- `1`-`9`, `0` switch themes · `P` panic (raw camera instantly) ·
+  `G` garment on/off · `Q` quit
+- `--profile` shows per-stage timings (pose/face/hand/composite), tracking
+  state, garment opacity and hands found.
+- Settings (theme/preset/fit) persist to `~/.suit-virtual-cam.json`.
+- Hands/fingers are tracked with MediaPipe Hand Landmarker and always render
+  in front of the garment; the garment fades out smoothly if tracking is lost.
+- Camera hot-unplug/stall triggers an automatic reopen instead of a frozen frame.
+
+## Docs
+- [Improvement plan & audit](docs/IMPROVEMENT_PLAN.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Benchmarks & manual test checklist](docs/BENCHMARKS.md)
+- [Third-party licenses](docs/THIRD_PARTY_LICENSES.md)
+- [Windows packaging](packaging/windows/README_WINDOWS.md)
+
+## Ethical use
+For personal presentation convenience only — not for deceiving anyone where
+appearance is verified, such as identity checks or proctored interviews.
