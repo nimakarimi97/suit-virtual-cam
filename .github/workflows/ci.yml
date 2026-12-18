@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [master, "feat/**"]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies (no MediaPipe/camera needed)
+        run: pip install numpy pillow opencv-python-headless
+      - name: Compile check
+        run: python -m compileall -q src assets tools tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Synthetic benchmark (smoke)
+        run: python tools/benchmark.py --frames 20
