@@ -17,6 +17,7 @@ from compositing import (  # noqa: E402
     hand_foreground_mask,
     refine_person_matte,
     render_shaded_sleeves,
+    render_shaded_sleeves_roi,
 )
 from filters import ArmChain  # noqa: E402
 
@@ -155,6 +156,14 @@ class TestSleeves(unittest.TestCase):
         ]
         out = render_shaded_sleeves((480, 640), arms, 280.0, (60, 40, 30), (245, 245, 245))
         self.assertGreater((out[:, :, 3] > 200).sum(), 10_000)
+
+    def test_sleeve_roi_uses_full_frame_coordinates(self):
+        arm = ArmChain(shoulder=(180.0, 100.0), elbow=(150.0, 270.0), wrist=(220.0, 400.0))
+        full = render_shaded_sleeves((480, 640), [arm], 280.0, (60, 40, 30), (245, 245, 245))
+        result = render_shaded_sleeves_roi((480, 640), [arm], 280.0, (60, 40, 30), (245, 245, 245))
+        self.assertIsNotNone(result)
+        crop, (x0, y0, x1, y1) = result
+        np.testing.assert_array_equal(crop, full[y0:y1, x0:x1])
 
     def test_collar_shadow_darkens_under_chin_only(self):
         suit = np.full((480, 640, 3), 200, dtype=np.uint8)

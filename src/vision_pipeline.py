@@ -10,6 +10,7 @@ overlay and benchmark tool.
 from __future__ import annotations
 
 import hashlib
+import math
 import sys
 import time
 import urllib.request
@@ -30,7 +31,7 @@ from compositing import (
     estimate_frame_noise,
     hand_foreground_mask,
     refine_person_matte,
-    render_shaded_sleeves,
+    render_shaded_sleeves_roi,
 )
 from filters import Point2DFilter, SuitPlacement, compute_suit_placement
 
@@ -60,6 +61,9 @@ _MODEL_BASE = "https://storage.googleapis.com/mediapipe-models"
 POSE_MODEL_URL = f"{_MODEL_BASE}/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
 FACE_MODEL_URL = f"{_MODEL_BASE}/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
 HAND_MODEL_URL = f"{_MODEL_BASE}/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+POSE_MODEL_SHA256 = "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a"
+FACE_MODEL_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+HAND_MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
 
 
 def _file_sha256(path: Path) -> str:
@@ -173,10 +177,12 @@ class SuitVisionPipeline:
         self._pose = None
         self._face = None
         self._hands = None
-        self._last_layer: tuple[np.ndarray, np.ndarray] | None = None  # (bgr, alpha)
+        self._last_layer: tuple[np.ndarray, np.ndarray, tuple[int, int, int, int], tuple[int, int]] | None = None
 
         try:
-            pose_path = _ensure_model("pose_landmarker_lite.task", POSE_MODEL_URL)
+            pose_path = _ensure_model(
+                "pose_landmarker_lite.task", POSE_MODEL_URL, expected_sha256=POSE_MODEL_SHA256
+            )
             self._pose = vision.PoseLandmarker.create_from_options(
                 vision.PoseLandmarkerOptions(
                     base_options=mp_python.BaseOptions(model_asset_buffer=pose_path.read_bytes()),
@@ -190,7 +196,9 @@ class SuitVisionPipeline:
             )
 
             if self.config.enable_face_mesh:
-                face_path = _ensure_model("face_landmarker.task", FACE_MODEL_URL)
+                face_path = _ensure_model(
+                    "face_landmarker.task", FACE_MODEL_URL, expected_sha256=FACE_MODEL_SHA256
+                )
                 self._face = vision.FaceLandmarker.create_from_options(
                     vision.FaceLandmarkerOptions(
                         base_options=mp_python.BaseOptions(model_asset_buffer=face_path.read_bytes()),
@@ -203,7 +211,9 @@ class SuitVisionPipeline:
                 )
 
             if self.config.enable_hands and self.config.enable_hand_occlusion:
-                hand_path = _ensure_model("hand_landmarker.task", HAND_MODEL_URL)
+                hand_path = _ensure_model(
+                    "hand_landmarker.task", HAND_MODEL_URL, expected_sha256=HAND_MODEL_SHA256
+                )
                 self._hands = vision.HandLandmarker.create_from_options(
                     vision.HandLandmarkerOptions(
                         base_options=mp_python.BaseOptions(model_asset_buffer=hand_path.read_bytes()),
@@ -292,7 +302,9 @@ class SuitVisionPipeline:
     def _filtered_lm(lm, idx, fw, fh, now, pfilter):
         pt = lm[idx]
         vis = getattr(pt, "visibility", 1.0)
-        if vis is not None and vis < 0.30:
+        if not math.isfinite(pt.x) or not math.isfinite(pt.y):
+            return None
+        if vis is not None and (not math.isfinite(vis) or vis < 0.30):
             return None
         return pfilter.filter(pt.x * fw, pt.y * fh, now)
 
@@ -361,6 +373,18 @@ class SuitVisionPipeline:
             roll=placement.roll,
         )
 
+    def last_effective_alpha(self, frame_shape: tuple[int, int]) -> np.ndarray:
+        """Return the full-frame effective garment alpha from the last tracked frame."""
+        fh, fw = frame_shape
+        full = np.zeros((fh, fw), dtype=np.float32)
+        if self._last_layer is None:
+            return full
+        _bgr, alpha_roi, (gx0, gy0, gx1, gy1), layer_shape = self._last_layer
+        if layer_shape != (fh, fw):
+            return full
+        full[gy0:gy1, gx0:gx1] = alpha_roi
+        return full
+
     def _fade_out_frame(self, frame_bgr: np.ndarray, now: float, metrics: FrameMetrics) -> np.ndarray:
         self._was_tracked = False
         self._clear_secondary_caches()
@@ -373,11 +397,13 @@ class SuitVisionPipeline:
                 self._last_layer = None
             metrics.composite_ms = (time.monotonic() - t_comp) * 1000.0
             return frame_bgr
-        layer_bgr, layer_alpha = self._last_layer
-        if layer_bgr.shape[:2] != frame_bgr.shape[:2]:
+        layer_bgr, layer_alpha, (gx0, gy0, gx1, gy1), layer_shape = self._last_layer
+        if layer_shape != frame_bgr.shape[:2]:
+            self._last_layer = None
             metrics.composite_ms = (time.monotonic() - t_comp) * 1000.0
             return frame_bgr
-        out = blend_over(frame_bgr, layer_bgr, layer_alpha * opacity)
+        out = frame_bgr.copy()
+        out[gy0:gy1, gx0:gx1] = blend_over(out[gy0:gy1, gx0:gx1], layer_bgr, layer_alpha * opacity)
         metrics.composite_ms = (time.monotonic() - t_comp) * 1000.0
         return out
 
@@ -484,12 +510,16 @@ class SuitVisionPipeline:
         sh, sw = self.suit_bgra.shape[:2]
         l_sh_z = float(getattr(lm[PL.LEFT_SHOULDER], "z", 0.0) or 0.0)
         r_sh_z = float(getattr(lm[PL.RIGHT_SHOULDER], "z", 0.0) or 0.0)
+        if not math.isfinite(l_sh_z):
+            l_sh_z = 0.0
+        if not math.isfinite(r_sh_z):
+            r_sh_z = 0.0
         nose_lm = lm[PL.NOSE] if hasattr(PL, "NOSE") else lm[0]
-        nose_z = (
-            float(getattr(nose_lm, "z", 0.0) or 0.0)
-            if (getattr(nose_lm, "visibility", 0) or 0) > 0.3
-            else None
-        )
+        nose_z = None
+        if (getattr(nose_lm, "visibility", 0) or 0) > 0.3:
+            candidate_nose_z = float(getattr(nose_lm, "z", 0.0) or 0.0)
+            if math.isfinite(candidate_nose_z):
+                nose_z = candidate_nose_z
         placement: SuitPlacement = compute_suit_placement(
             suit_size=(sw, sh),
             left_shoulder=sh_l, right_shoulder=sh_r,
@@ -501,38 +531,83 @@ class SuitVisionPipeline:
             left_shoulder_z=l_sh_z, right_shoulder_z=r_sh_z,
             nose_z=nose_z,
         )
-        if placement.perspective_src is not None and placement.perspective_dst is not None:
-            homog = cv2.getPerspectiveTransform(placement.perspective_src, placement.perspective_dst)
-            warped = cv2.warpPerspective(
-                self.suit_bgra, homog, (fw, fh),
-                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0, 0),
-            )
+        use_persp = placement.perspective_src is not None and placement.perspective_dst is not None
+        corners = np.array([[[0.0, 0.0], [sw, 0.0], [sw, sh], [0.0, sh]]], dtype=np.float32)
+        if use_persp:
+            homog_full = cv2.getPerspectiveTransform(placement.perspective_src, placement.perspective_dst)
+            proj = cv2.perspectiveTransform(corners, homog_full)[0]
         else:
-            affine = cv2.getAffineTransform(placement.src_points, placement.dst_points)
-            warped = cv2.warpAffine(
-                self.suit_bgra, affine, (fw, fh),
-                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0, 0),
-            )
+            affine_full = cv2.getAffineTransform(placement.src_points, placement.dst_points)
+            proj = cv2.transform(corners, affine_full)[0]
 
+        sleeves_res = None
         if self.config.enable_arm_sleeves and placement.arms:
-            sleeves = render_shaded_sleeves(
+            sleeves_res = render_shaded_sleeves_roi(
                 (fh, fw), placement.arms, placement.shoulder_width,
                 self.config.jacket_bgr, self.config.cuff_bgr,
                 width_scale=self.config.width_scale,
             )
-            torso_a = warped[:, :, 3:4].astype(np.float32) / 255.0
-            sleeve_a = sleeves[:, :, 3:4].astype(np.float32) / 255.0
-            # Torso over sleeves at the shoulder seam; sleeves elsewhere.
-            suit_bgr = (torso_a * warped[:, :, :3]
-                        + (1.0 - torso_a) * sleeves[:, :, :3]).astype(np.uint8)
-            suit_alpha = np.maximum(torso_a, sleeve_a)[:, :, 0]
+
+        pts_x = proj[:, 0].tolist()
+        pts_y = proj[:, 1].tolist()
+        if sleeves_res is not None:
+            _, (sx0, sy0, sx1, sy1) = sleeves_res
+            pts_x.extend([sx0, sx1])
+            pts_y.extend([sy0, sy1])
+        gx0 = max(0, int(math.floor(min(pts_x))) - 2)
+        gx1 = min(fw, int(math.ceil(max(pts_x))) + 2)
+        gy0 = max(0, int(math.floor(min(pts_y))) - 2)
+        gy1 = min(fh, int(math.ceil(max(pts_y))) + 2)
+
+        seg_mask = None
+        if pose_res.segmentation_masks:
+            seg_mask = pose_res.segmentation_masks[0].numpy_view()
+        foreground = self._foreground_mask((fh, fw), seg_mask, jaw_pts, placement, hands_px)
+        opacity = self._fade.update(True, now)
+        self._was_tracked = True
+
+        if gx1 <= gx0 or gy1 <= gy0:
+            self._last_layer = None
+            metrics.composite_ms = (time.monotonic() - t0) * 1000.0
+            metrics.tracked = True
+            metrics.opacity = opacity
+            self._finish_metrics(metrics, t_start)
+            return frame_bgr
+
+        rw, rh = gx1 - gx0, gy1 - gy0
+        offset = np.array([gx0, gy0], dtype=np.float32)
+        if use_persp:
+            homog = cv2.getPerspectiveTransform(placement.perspective_src, placement.perspective_dst - offset)
+            warped = cv2.warpPerspective(
+                self.suit_bgra, homog, (rw, rh),
+                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+        else:
+            affine = cv2.getAffineTransform(placement.src_points, placement.dst_points - offset)
+            warped = cv2.warpAffine(
+                self.suit_bgra, affine, (rw, rh),
+                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+
+        if sleeves_res is not None:
+            sleeves_crop, (sx0, sy0, sx1, sy1) = sleeves_res
+            sleeves_roi = np.zeros((rh, rw, 4), dtype=np.uint8)
+            sleeves_roi[sy0 - gy0:sy1 - gy0, sx0 - gx0:sx1 - gx0] = sleeves_crop
+            torso_a = warped[:, :, 3].astype(np.float32) * (1.0 / 255.0)
+            sleeve_a = sleeves_roi[:, :, 3].astype(np.float32) * (1.0 / 255.0)
+            suit_bgr = cv2.blendLinear(warped[:, :, :3], sleeves_roi[:, :, :3], torso_a, 1.0 - torso_a)
+            suit_alpha = np.maximum(torso_a, sleeve_a)
         else:
             suit_bgr = warped[:, :, :3]
-            suit_alpha = warped[:, :, 3].astype(np.float32) / 255.0
+            suit_alpha = warped[:, :, 3].astype(np.float32) * (1.0 / 255.0)
 
-        suit_bgr = self._collar_shadow(suit_bgr, placement, chin_point=chin_pt)
+        local_neck = (placement.neck_center[0] - gx0, placement.neck_center[1] - gy0)
+        local_chin = (chin_pt[0] - gx0, chin_pt[1] - gy0) if chin_pt is not None else None
+        suit_bgr = apply_collar_shadow(
+            suit_bgr, local_neck, placement.shoulder_width, chin_point=local_chin, roll=placement.roll
+        )
 
         if self.config.enable_lighting_match:
             self._lighting.update(
@@ -545,16 +620,10 @@ class SuitVisionPipeline:
                 self._noise_sigma = estimate_frame_noise(frame_bgr)
             suit_bgr = add_matched_grain(suit_bgr, suit_alpha, self._noise_sigma, self._rng)
 
-        seg_mask = None
-        if pose_res.segmentation_masks:
-            seg_mask = pose_res.segmentation_masks[0].numpy_view()
-        foreground = self._foreground_mask((fh, fw), seg_mask, jaw_pts, placement, hands_px)
-
-        opacity = self._fade.update(True, now)
-        self._was_tracked = True
-        effective_alpha = suit_alpha * (1.0 - foreground)
-        self._last_layer = (suit_bgr.copy(), effective_alpha.copy())
-        out = blend_over(frame_bgr, suit_bgr, effective_alpha * opacity)
+        effective_alpha = suit_alpha * (1.0 - foreground[gy0:gy1, gx0:gx1])
+        self._last_layer = (suit_bgr.copy(), effective_alpha.copy(), (gx0, gy0, gx1, gy1), (fh, fw))
+        out = frame_bgr.copy()
+        out[gy0:gy1, gx0:gx1] = blend_over(out[gy0:gy1, gx0:gx1], suit_bgr, effective_alpha * opacity)
         metrics.composite_ms = (time.monotonic() - t0) * 1000.0
         metrics.tracked = True
         metrics.opacity = opacity

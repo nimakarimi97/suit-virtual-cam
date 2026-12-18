@@ -14,6 +14,7 @@ Scenarios:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import sys
@@ -33,11 +34,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "assets"))
 
-from compositing import HAND_TIP_IDX, render_shaded_sleeves  # noqa: E402
-from filters import compute_suit_placement  # noqa: E402
 from generate_suit import build_suit_rgba  # noqa: E402
 
 import vision_pipeline  # noqa: E402
+from compositing import HAND_TIP_IDX, hand_foreground_mask, render_shaded_sleeves  # noqa: E402
+from filters import compute_suit_placement  # noqa: E402
 
 FRAME_W, FRAME_H = 1280, 720
 HAND_FINGERTIP_FG_MIN = 0.95
@@ -150,6 +151,21 @@ def _write_fake_task_zip(path: Path, size: int = 120_000) -> None:
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("weights.bin", b"A" * size)
     path.write_bytes(buf.getvalue())
+
+
+def _patch_test_model_hashes(models_dir: Path):
+    hashes = {
+        "POSE_MODEL_SHA256": hashlib.sha256(
+            (models_dir / "pose_landmarker_lite.task").read_bytes()
+        ).hexdigest(),
+        "FACE_MODEL_SHA256": hashlib.sha256(
+            (models_dir / "face_landmarker.task").read_bytes()
+        ).hexdigest(),
+        "HAND_MODEL_SHA256": hashlib.sha256(
+            (models_dir / "hand_landmarker.task").read_bytes()
+        ).hexdigest(),
+    }
+    return mock.patch.multiple(vision_pipeline, **hashes)
 
 
 def _build_mock_pipeline(state: dict, suit_bgra: np.ndarray):
@@ -320,12 +336,13 @@ def run_stress_scenarios() -> list[dict]:
                 mock.patch("vision_pipeline.time.monotonic", side_effect=lambda: t["now"]),
                 mock.patch.dict(sys.modules, modules),
                 mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+                _patch_test_model_hashes(tmp_dir),
             ):
                 pipe = vision_pipeline.SuitVisionPipeline(suit_bgra)
                 for step in range(8):
                     t["now"] = 100.0 + step * 0.08
                     out = pipe.process_frame(frame)
-                effective_alpha = pipe._last_layer[1]
+                effective_alpha = pipe.last_effective_alpha((FRAME_H, FRAME_W))
                 placement = compute_suit_placement(
                     suit_size=(suit_bgra.shape[1], suit_bgra.shape[0]),
                     left_shoulder=(440.0, 360.0), right_shoulder=(840.0, 360.0),
@@ -342,6 +359,13 @@ def run_stress_scenarios() -> list[dict]:
             tip_fg_vals = []
             hand_alphas = []
             max_rgb_diff = 0
+            hand_mask = hand_foreground_mask(
+                (FRAME_H, FRAME_W), sc["hands"],
+                dilation_px=max(5, int(placement.shoulder_width * 0.022)),
+            )
+            hand_region = hand_mask > 0.95
+            if np.any(hand_region):
+                hand_alphas.extend(effective_alpha[hand_region].tolist())
             for hand in sc["hands"]:
                 for l_idx, (hx, hy) in enumerate(hand):
                     x, y = int(round(hx)), int(round(hy))
@@ -394,6 +418,7 @@ def run_stress_scenarios() -> list[dict]:
             mock.patch("vision_pipeline.time.monotonic", side_effect=lambda: t["now"]),
             mock.patch.dict(sys.modules, modules),
             mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+            _patch_test_model_hashes(tmp_dir),
         ):
             pipe = vision_pipeline.SuitVisionPipeline(suit_bgra)
             for idx_f, (wr_list, hand_pts) in enumerate(leave_frames):
@@ -403,9 +428,16 @@ def run_stress_scenarios() -> list[dict]:
                 t["now"] = 200.0 + idx_f * 0.1
                 pipe.process_frame(frame)
                 if hand_pts is not None:
-                    ea = pipe._last_layer[1]
+                    ea = pipe.last_effective_alpha((FRAME_H, FRAME_W))
                     pl = compute_suit_placement((1000, 860), (440.0, 360.0), (840.0, 360.0))
                     fg_m = pipe._foreground_mask((FRAME_H, FRAME_W), seg_default, None, pl, [hand_pts])
+                    hand_mask = hand_foreground_mask(
+                        (FRAME_H, FRAME_W), [hand_pts],
+                        dilation_px=max(5, int(pl.shoulder_width * 0.022)),
+                    )
+                    hand_region = hand_mask > 0.95
+                    if np.any(hand_region):
+                        leave_alphas.extend(ea[hand_region].tolist())
                     for l_idx, (hx, hy) in enumerate(hand_pts):
                         tx, ty = int(round(hx)), int(round(hy))
                         if 0 <= tx < FRAME_W and 0 <= ty < FRAME_H:
@@ -430,6 +462,7 @@ def run_stress_scenarios() -> list[dict]:
             mock.patch("vision_pipeline.time.monotonic", side_effect=lambda: t["now"]),
             mock.patch.dict(sys.modules, modules),
             mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+            _patch_test_model_hashes(tmp_dir),
         ):
             pipe = vision_pipeline.SuitVisionPipeline(suit_bgra)
             for step in range(12):
@@ -440,9 +473,16 @@ def run_stress_scenarios() -> list[dict]:
                 state["hands"] = [hand_pts]
                 t["now"] = 300.0 + step * (1.0 / 30.0)
                 pipe.process_frame(frame)
-                ea = pipe._last_layer[1]
+                ea = pipe.last_effective_alpha((FRAME_H, FRAME_W))
                 pl = compute_suit_placement((1000, 860), (440.0, 360.0), (840.0, 360.0))
                 fg_m = pipe._foreground_mask((FRAME_H, FRAME_W), seg_default, None, pl, [hand_pts])
+                hand_mask = hand_foreground_mask(
+                    (FRAME_H, FRAME_W), [hand_pts],
+                    dilation_px=max(5, int(pl.shoulder_width * 0.022)),
+                )
+                hand_region = hand_mask > 0.95
+                if np.any(hand_region):
+                    fast_alphas.extend(ea[hand_region].tolist())
                 for l_idx, (hx, hy) in enumerate(hand_pts):
                     tx, ty = int(round(hx)), int(round(hy))
                     if 0 <= tx < FRAME_W and 0 <= ty < FRAME_H:

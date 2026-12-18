@@ -63,9 +63,9 @@ def refine_person_matte(
         mask = mask[:, :, 0]
     if not np.isfinite(mask).all():
         mask = np.nan_to_num(mask, nan=0.0, posinf=1.0, neginf=0.0)
-    # Refine at half resolution for large frames; the matte is soft anyway
-    # and full-res blur at 1080p costs >10 ms on modest CPUs.
-    work_shape = (max(1, fh // 2), max(1, fw // 2)) if fh >= 900 else (fh, fw)
+    # Refine at half resolution for 720p+ frames; MediaPipe's raw mask is
+    # low-res anyway and full-res blur costs >10 ms on modest CPUs.
+    work_shape = (max(1, fh // 2), max(1, fw // 2)) if fh >= 700 else (fh, fw)
     if mask.shape[:2] != work_shape:
         mask = cv2.resize(mask, (work_shape[1], work_shape[0]),
                           interpolation=cv2.INTER_LINEAR)
@@ -215,12 +215,15 @@ class LightingMatcher:
 
     Samples a small patch around the nose/cheeks (not a big square including
     hair/background), then EMA-smooths gain and tint so auto-exposure and
-    auto-white-balance shifts do not make the garment pulse.
+    auto-white-balance shifts do not make the garment pulse. Uses a cached
+    256-entry BGR LUT with cv2.LUT for fast uint8 application.
     """
 
     def __init__(self, smoothing: float = 0.08) -> None:
         self.smoothing = smoothing
         self.estimate = LightingEstimate()
+        self._lut_factor: np.ndarray | None = None
+        self._lut: np.ndarray | None = None
 
     def update(
         self, frame_bgr: np.ndarray, face_center: tuple[float, float], radius: int
@@ -242,9 +245,21 @@ class LightingMatcher:
         self.estimate.tint_bgr += a * (tint - self.estimate.tint_bgr)
         return self.estimate
 
-    def apply(self, garment_bgr: np.ndarray) -> np.ndarray:
+    def _get_lut(self) -> np.ndarray:
         factor = (self.estimate.gain * self.estimate.tint_bgr).astype(np.float32)
-        return np.clip(garment_bgr.astype(np.float32) * factor, 0, 255).astype(np.uint8)
+        if self._lut is not None and self._lut_factor is not None:
+            if np.allclose(factor, self._lut_factor, atol=1e-4):
+                return self._lut
+        ramp = np.arange(256, dtype=np.float32)[:, None]
+        lut = np.clip(ramp * factor[None, :], 0, 255).astype(np.uint8)
+        self._lut = lut.reshape(1, 256, 3)
+        self._lut_factor = factor
+        return self._lut
+
+    def apply(self, garment_bgr: np.ndarray) -> np.ndarray:
+        if garment_bgr.size == 0:
+            return garment_bgr
+        return cv2.LUT(garment_bgr, self._get_lut())
 
 
 def estimate_frame_noise(frame_bgr: np.ndarray) -> float:
@@ -258,11 +273,24 @@ def add_matched_grain(
     garment_bgr: np.ndarray, alpha: np.ndarray, sigma: float, rng: np.random.Generator
 ) -> np.ndarray:
     """Add webcam-like grain to the garment so it does not look pasted on."""
-    if sigma <= 0.3:
+    if sigma <= 0.3 or garment_bgr.size == 0:
         return garment_bgr
-    noise = rng.normal(0.0, sigma, garment_bgr.shape[:2]).astype(np.float32)
-    out = garment_bgr.astype(np.float32) + noise[:, :, None] * alpha[:, :, None]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    # Generate float32 noise directly and apply in int16/uint8 only on active rows/cols.
+    nz_rows = np.flatnonzero(alpha.max(axis=1) > 0.01)
+    if nz_rows.size == 0:
+        return garment_bgr
+    y0, y1 = int(nz_rows[0]), int(nz_rows[-1]) + 1
+    nz_cols = np.flatnonzero(alpha[y0:y1].max(axis=0) > 0.01)
+    if nz_cols.size == 0:
+        return garment_bgr
+    x0, x1 = int(nz_cols[0]), int(nz_cols[-1]) + 1
+
+    out = garment_bgr.copy()
+    roi = out[y0:y1, x0:x1]
+    noise = rng.normal(0.0, sigma, (y1 - y0, x1 - x0)).astype(np.float32)
+    delta = np.rint(noise * alpha[y0:y1, x0:x1]).astype(np.int16)
+    out[y0:y1, x0:x1] = np.clip(roi.astype(np.int16) + delta[:, :, None], 0, 255).astype(np.uint8)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -319,36 +347,31 @@ def _shade_mask_into_crop(
     shade = 0.68 + 0.40 * np.sqrt(np.clip(dist / peak, 0.0, 1.0))
     shade = cv2.resize(shade, (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_LINEAR)
     region = mask > 0
-    for c in range(3):
-        channel = np.clip(color[c] * shade, 0, 255).astype(np.uint8)
-        crop[:, :, c] = np.where(region, channel, crop[:, :, c])
+    for channel_idx in range(3):
+        channel = np.clip(color[channel_idx] * shade, 0, 255).astype(np.uint8)
+        crop[:, :, channel_idx] = np.where(region, channel, crop[:, :, channel_idx])
     crop[:, :, 3] = np.where(region, 255, crop[:, :, 3])
 
 
-def render_shaded_sleeves(
+def render_shaded_sleeves_roi(
     frame_shape: tuple[int, int],
     arms: list,
     shoulder_width: float,
     jacket_bgr: tuple[int, int, int],
     cuff_bgr: tuple[int, int, int],
     width_scale: float = 1.0,
-) -> np.ndarray:
-    """Render jacket sleeves + shirt cuffs as BGRA with cylinder shading.
-
-    Each arm is shaded in its own tight clipped ROI so crossed/overlapping
-    sleeves keep a clean cylinder edge seam instead of merging into one blob,
-    and arms outside the frame safely return a transparent image.
-    """
+) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
+    """Render sleeves + cuffs into a tight union ROI ``(bgra, (x0, y0, x1, y1))``."""
     fh, fw = frame_shape
     if fh <= 0 or fw <= 0 or not arms:
-        return np.zeros((max(0, fh), max(0, fw), 4), dtype=np.uint8)
+        return None
 
-    out = np.zeros((fh, fw, 4), dtype=np.uint8)
     sh_r = shoulder_width * 0.205 * width_scale
     el_r = shoulder_width * 0.16 * width_scale
     wr_r = shoulder_width * 0.118 * width_scale
     pad = int(math.ceil(max(sh_r, el_r, wr_r))) + 10
 
+    arm_crops: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
     for arm in arms:
         pts_arm = [arm.shoulder, arm.elbow] + ([arm.wrist] if arm.wrist is not None else [])
         x0 = max(0, int(math.floor(min(p[0] for p in pts_arm))) - pad)
@@ -378,8 +401,6 @@ def render_shaded_sleeves(
                 sleeve_dist = max(0.0, cuff_stop - cuff_len)
                 sleeve_end = (el[0] + ux * sleeve_dist, el[1] + uy * sleeve_dist)
                 cuff_end = (el[0] + ux * cuff_stop, el[1] + uy * cuff_stop)
-                # Straight sleeve opening at sleeve_end; cuff sits on top from
-                # sleeve_end to cuff_end so foreshortened elbows cannot swallow it.
                 jacket_mask = cv2.bitwise_or(
                     jacket_mask,
                     _tapered_limb_mask(crop_shape, el, sleeve_end, el_r, wr_r, cap_p1=True, cap_p2=False),
@@ -396,12 +417,45 @@ def render_shaded_sleeves(
         _shade_mask_into_crop(arm_crop, jacket_mask, jacket_bgr)
         _shade_mask_into_crop(arm_crop, cuff_mask, cuff_bgr)
         arm_crop[:, :, 3] = cv2.GaussianBlur(arm_crop[:, :, 3], (5, 5), 0)
+        arm_crops.append((arm_crop, (x0, y0, x1, y1)))
 
-        a = arm_crop[:, :, 3:4].astype(np.float32) / 255.0
-        dst = out[y0:y1, x0:x1]
-        dst[:, :, :3] = (a * arm_crop[:, :, :3] + (1.0 - a) * dst[:, :, :3]).astype(np.uint8)
-        dst[:, :, 3] = np.maximum(dst[:, :, 3], arm_crop[:, :, 3])
+    if not arm_crops:
+        return None
+    ux0 = min(box[0] for _, box in arm_crops)
+    uy0 = min(box[1] for _, box in arm_crops)
+    ux1 = max(box[2] for _, box in arm_crops)
+    uy1 = max(box[3] for _, box in arm_crops)
+    union = np.zeros((uy1 - uy0, ux1 - ux0, 4), dtype=np.uint8)
+    for arm_crop, (x0, y0, x1, y1) in arm_crops:
+        dst = union[y0 - uy0:y1 - uy0, x0 - ux0:x1 - ux0]
+        if not dst[:, :, 3].any():
+            dst[:] = arm_crop
+        else:
+            a = arm_crop[:, :, 3].astype(np.float32) * (1.0 / 255.0)
+            dst[:, :, :3] = cv2.blendLinear(arm_crop[:, :, :3], dst[:, :, :3], a, 1.0 - a)
+            dst[:, :, 3] = np.maximum(dst[:, :, 3], arm_crop[:, :, 3])
+    return union, (ux0, uy0, ux1, uy1)
 
+
+def render_shaded_sleeves(
+    frame_shape: tuple[int, int],
+    arms: list,
+    shoulder_width: float,
+    jacket_bgr: tuple[int, int, int],
+    cuff_bgr: tuple[int, int, int],
+    width_scale: float = 1.0,
+) -> np.ndarray:
+    """Render jacket sleeves + shirt cuffs as BGRA with cylinder shading."""
+    fh, fw = frame_shape
+    if fh <= 0 or fw <= 0:
+        return np.zeros((max(0, fh), max(0, fw), 4), dtype=np.uint8)
+    out = np.zeros((fh, fw, 4), dtype=np.uint8)
+    res = render_shaded_sleeves_roi(
+        frame_shape, arms, shoulder_width, jacket_bgr, cuff_bgr, width_scale=width_scale
+    )
+    if res is not None:
+        crop, (x0, y0, x1, y1) = res
+        out[y0:y1, x0:x1] = crop
     return out
 
 

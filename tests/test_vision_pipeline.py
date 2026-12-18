@@ -137,6 +137,21 @@ def _write_fake_task_zip(path: Path, size: int = 120_000) -> bytes:
     return raw
 
 
+def _patch_test_model_hashes(models_dir: Path):
+    hashes = {
+        "POSE_MODEL_SHA256": hashlib.sha256(
+            (models_dir / "pose_landmarker_lite.task").read_bytes()
+        ).hexdigest(),
+        "FACE_MODEL_SHA256": hashlib.sha256(
+            (models_dir / "face_landmarker.task").read_bytes()
+        ).hexdigest(),
+        "HAND_MODEL_SHA256": hashlib.sha256(
+            (models_dir / "hand_landmarker.task").read_bytes()
+        ).hexdigest(),
+    }
+    return mock.patch.multiple(vision_pipeline, **hashes)
+
+
 class TestVisionPipeline(unittest.TestCase):
     def setUp(self):
         self.suit = build_suit_rgba()
@@ -147,7 +162,11 @@ class TestVisionPipeline(unittest.TestCase):
             tmp_dir = Path(tmp)
             for name in ("pose_landmarker_lite.task", "face_landmarker.task", "hand_landmarker.task"):
                 _write_fake_task_zip(tmp_dir / name)
-            with mock.patch.dict(sys.modules, modules), mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir):
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+                _patch_test_model_hashes(tmp_dir),
+            ):
                 return vision_pipeline.SuitVisionPipeline(self.suit), created
 
     def test_fade_out_reports_real_opacity_not_zero(self):
@@ -170,7 +189,11 @@ class TestVisionPipeline(unittest.TestCase):
                 tmp_dir = Path(tmp)
                 for name in ("pose_landmarker_lite.task", "face_landmarker.task", "hand_landmarker.task"):
                     _write_fake_task_zip(tmp_dir / name)
-                with mock.patch.dict(sys.modules, modules), mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir):
+                with (
+                    mock.patch.dict(sys.modules, modules),
+                    mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+                    _patch_test_model_hashes(tmp_dir),
+                ):
                     pipe = vision_pipeline.SuitVisionPipeline(self.suit)
                     frame = np.zeros((240, 320, 3), dtype=np.uint8)
                     for step in range(4):
@@ -178,18 +201,36 @@ class TestVisionPipeline(unittest.TestCase):
                         pipe.process_frame(frame)
                     self.assertGreater(pipe.last_metrics.opacity, 0.9)
 
+                    t["now"] = 10.8
+                    pipe.process_frame(np.zeros((300, 400, 3), dtype=np.uint8))
                     has_pose["val"] = False
-                    t["now"] = 11.0  # dt=0.4s -> fade_out 0.6s -> ~0.33 remaining
+                    t["now"] = 11.2  # dt=0.4s -> fade_out 0.6s -> ~0.33 remaining
                     pipe.process_frame(frame)
                     self.assertFalse(pipe.last_metrics.tracked)
                     self.assertGreater(pipe.last_metrics.opacity, 0.2)
                     self.assertLess(pipe.last_metrics.opacity, 0.8)
+                    self.assertIsNone(pipe._last_layer)
 
                     t["now"] = 12.0  # fully faded out
                     pipe.process_frame(frame)
                     self.assertEqual(pipe.last_metrics.opacity, 0.0)
                     self.assertIsNone(pipe._last_layer)
                     pipe.close()
+
+    def test_invalid_pose_coordinates_are_rejected(self):
+        landmark = _Pt(float("nan"), 0.5)
+        pfilter = vision_pipeline.Point2DFilter()
+        self.assertIsNone(
+            vision_pipeline.SuitVisionPipeline._filtered_lm(
+                [landmark], 0, 320, 240, 1.0, pfilter
+            )
+        )
+        landmark = _Pt(0.5, 0.5, visibility=float("nan"))
+        self.assertIsNone(
+            vision_pipeline.SuitVisionPipeline._filtered_lm(
+                [landmark], 0, 320, 240, 1.0, pfilter
+            )
+        )
 
     def test_stale_jaw_and_hand_caches_clear_on_miss_and_recovery(self):
         state = {"pose": True, "face": True, "hands": True}
@@ -211,7 +252,10 @@ class TestVisionPipeline(unittest.TestCase):
             tmp_dir = Path(tmp)
             for name in ("pose_landmarker_lite.task", "face_landmarker.task", "hand_landmarker.task"):
                 _write_fake_task_zip(tmp_dir / name)
-            with mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir):
+            with (
+                mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+                _patch_test_model_hashes(tmp_dir),
+            ):
                 pipe = vision_pipeline.SuitVisionPipeline(self.suit)
                 frame = np.zeros((240, 320, 3), dtype=np.uint8)
                 pipe.process_frame(frame)
@@ -264,7 +308,11 @@ class TestVisionPipeline(unittest.TestCase):
             tmp_dir = Path(tmp)
             for name in ("pose_landmarker_lite.task", "face_landmarker.task", "hand_landmarker.task"):
                 _write_fake_task_zip(tmp_dir / name)
-            with mock.patch.dict(sys.modules, modules), mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir):
+            with (
+                mock.patch.dict(sys.modules, modules),
+                mock.patch.object(vision_pipeline, "MODELS_DIR", tmp_dir),
+                _patch_test_model_hashes(tmp_dir),
+            ):
                 with self.assertRaises(RuntimeError):
                     vision_pipeline.SuitVisionPipeline(self.suit)
                 self.assertTrue(created["pose"].closed)
@@ -287,6 +335,20 @@ class TestVisionPipeline(unittest.TestCase):
             got = vision_pipeline._ensure_model("test.task", "https://example.invalid/test.task", models_dir=tmp_dir)
             self.assertEqual(got, model_path)
             self.assertEqual((tmp_dir / "test.task.sha256").read_text().strip(), digest)
+
+            download_dir = tmp_dir / "checksum-mismatch"
+            download_dir.mkdir()
+            fake_resp = io.BytesIO(good_bytes)
+            with mock.patch("vision_pipeline.urllib.request.urlopen", return_value=fake_resp):
+                with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                    vision_pipeline._ensure_model(
+                        "test.task",
+                        "https://example.invalid/test.task",
+                        expected_sha256="0" * 64,
+                        models_dir=download_dir,
+                    )
+            self.assertFalse((download_dir / "test.task").exists())
+            self.assertFalse((download_dir / "test.tmp").exists())
 
             # Corrupt model bytes while .sha256 stays original -> triggers re-download & cleans .tmp on failure
             model_path.write_bytes(b"X" * 150_000)
