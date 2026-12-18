@@ -325,14 +325,15 @@ class SuitVisionPipeline:
             ])
             cv2.fillPoly(head, [poly], 1.0, lineType=cv2.LINE_AA)
         else:
-            cut_y = max(0, int(placement.collar_top_y + placement.shoulder_width * 0.08))
+            cut_y = max(0, int(placement.collar_top_y))
             head[:cut_y, :] = 1.0
         neck_w = max(8, int(placement.shoulder_width * 0.16))
         neck_h = max(8, int(placement.shoulder_width * 0.17))
         cv2.ellipse(
             head,
-            (int(placement.neck_center[0]), int(placement.collar_top_y + neck_h * 0.25)),
-            (neck_w, neck_h), 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA,
+            (int(placement.neck_center[0] + math.sin(placement.roll) * neck_h),
+             int(placement.neck_center[1] - math.cos(placement.roll) * neck_h)),
+            (neck_w, neck_h), math.degrees(placement.roll), 0, 360, 1.0, -1, lineType=cv2.LINE_AA,
         )
         # Soften jawline/neck contour so polygon edges never look cut out.
         head = cv2.GaussianBlur(head, (3, 3), 0)

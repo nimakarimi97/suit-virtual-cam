@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 
 
@@ -165,18 +166,20 @@ def compute_suit_placement(
     half_pad = 0.36 * width_scale
     dst_left = (
         collar_x - shoulder_vec_x * (0.5 + half_pad),
-        collar_y - shoulder_vec_y * (0.5 + half_pad) + perp_y * shoulder_dist * 0.14,
+        collar_y - shoulder_vec_y * (0.5 + half_pad),
     )
     dst_right = (
         collar_x + shoulder_vec_x * (0.5 + half_pad),
-        collar_y + shoulder_vec_y * (0.5 + half_pad) + perp_y * shoulder_dist * 0.14,
+        collar_y + shoulder_vec_y * (0.5 + half_pad),
     )
     dst_points = np.array([dst_left, dst_right, (chest_x, chest_y)], dtype=np.float32)
 
+    # The procedural artwork's collar band starts at y=75 on its 860px canvas.
+    collar_source_y = sh * (75.0 / 860.0)
     src_points = np.array(
         [
-            [sw * 0.075, sh * 0.225],
-            [sw * 0.925, sh * 0.225],
+            [sw * 0.075, collar_source_y],
+            [sw * 0.925, collar_source_y],
             [sw * 0.500, sh * 0.960],
         ],
         dtype=np.float32,
@@ -184,8 +187,8 @@ def compute_suit_placement(
 
     perspective_src = np.array(
         [
-            [sw * 0.075, sh * 0.225],
-            [sw * 0.925, sh * 0.225],
+            [sw * 0.075, collar_source_y],
+            [sw * 0.925, collar_source_y],
             [sw * 0.860, sh * 0.960],
             [sw * 0.140, sh * 0.960],
         ],
@@ -196,14 +199,14 @@ def compute_suit_placement(
     top_pitch = 1.0 + 0.08 * pitch
     bot_pitch = 1.0 - 0.08 * pitch
     bot_half_ratio = (0.860 - 0.140) / (0.925 - 0.075)
-    shoulder_drop = perp_y * shoulder_dist * 0.14
+    top_center_shift = (l_half - r_half) * top_pitch * 0.5
     dst_tl = (
-        collar_x - shoulder_vec_x * l_half * top_pitch,
-        collar_y - shoulder_vec_y * l_half * top_pitch + shoulder_drop,
+        collar_x - shoulder_vec_x * (l_half * top_pitch - top_center_shift),
+        collar_y - shoulder_vec_y * (l_half * top_pitch - top_center_shift),
     )
     dst_tr = (
-        collar_x + shoulder_vec_x * r_half * top_pitch,
-        collar_y + shoulder_vec_y * r_half * top_pitch + shoulder_drop,
+        collar_x + shoulder_vec_x * (r_half * top_pitch + top_center_shift),
+        collar_y + shoulder_vec_y * (r_half * top_pitch + top_center_shift),
     )
     yaw_tilt = torso_len * (0.06 * yaw)
     dst_br = (
@@ -215,6 +218,11 @@ def compute_suit_placement(
         chest_y - shoulder_vec_y * l_half * bot_half_ratio * bot_pitch + perp_y * yaw_tilt,
     )
     perspective_dst = np.array([dst_tl, dst_tr, dst_br, dst_bl], dtype=np.float32)
+    transform = cv2.getPerspectiveTransform(perspective_src, perspective_dst)
+    if abs(np.linalg.det(transform)) > 1e-9:
+        collar_source = np.array([[[sw * 0.5, collar_source_y]]], dtype=np.float32)
+        projected = cv2.perspectiveTransform(collar_source, transform)[0, 0]
+        perspective_dst += np.array([collar_x, collar_y], dtype=np.float32) - projected
 
     arms: list[ArmChain] = []
     l_anchor = (lx - shoulder_vec_x * 0.08 * width_scale, ly - shoulder_vec_y * 0.08 * width_scale)

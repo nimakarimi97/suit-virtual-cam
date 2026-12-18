@@ -14,6 +14,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
+import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -168,6 +169,35 @@ class TestVisionPipeline(unittest.TestCase):
                 _patch_test_model_hashes(tmp_dir),
             ):
                 return vision_pipeline.SuitVisionPipeline(self.suit), created
+
+    def test_neck_mask_protects_neck_without_hiding_tie_knot(self):
+        pipe = object.__new__(vision_pipeline.SuitVisionPipeline)
+        pipe.config = SimpleNamespace(enable_hand_occlusion=False)
+        pipe._temporal_matte = vision_pipeline.TemporalMatte()
+        for slope, depth in ((-40, -0.15), (0, 0.0), (40, 0.15)):
+            with self.subTest(slope=slope, depth=depth):
+                placement = vision_pipeline.compute_suit_placement(
+                    (1000, 860), (400, 420 - slope), (880, 420 + slope),
+                    chin_point=(640, 300),
+                    left_shoulder_z=-depth, right_shoulder_z=depth,
+                )
+                transform = cv2.getPerspectiveTransform(placement.perspective_src, placement.perspective_dst)
+                knot = cv2.perspectiveTransform(
+                    np.array([[[500, 128]]], dtype=np.float32), transform
+                )[0, 0]
+                nx, ny = placement.neck_center
+                jaw = np.array([
+                    [nx - 80, ny - 75], [nx - 40, ny - 38], [nx, ny - 28],
+                    [nx + 40, ny - 38], [nx + 80, ny - 75],
+                ], dtype=np.float32)
+                for jaw_points, seg in ((None, None), (jaw, np.ones((90, 160), dtype=np.float32))):
+                    mask = pipe._foreground_mask((720, 1280), seg, jaw_points, placement, [])
+                    self.assertGreater(mask[int(ny - placement.shoulder_width * 0.08), int(nx)], 0.95)
+                    self.assertLess(mask[int(round(knot[1])), int(round(knot[0]))], 0.05)
+                warped = cv2.warpPerspective(self.suit, transform, (1280, 720))
+                knot_pixel = warped[int(round(knot[1])), int(round(knot[0]))]
+                self.assertGreater(knot_pixel[3], 240)
+                self.assertGreater(int(knot_pixel[2]), int(knot_pixel[0]) + 30)
 
     def test_fade_out_reports_real_opacity_not_zero(self):
         has_pose = {"val": True}
